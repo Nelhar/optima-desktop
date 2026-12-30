@@ -26,7 +26,7 @@ def offline(data):
         raise ValueError(f'Offline check failed at byte {bad.start()}: {bad.group()!r}')
 
 
-def suite_code(name):
+def suite_code(name, version=None):
     js = checked(root / 'tests' / (name + '.js')).read_bytes()
     if name == 'regression':
         # Same compatibility changes as Concept 02; leave original suites intact.
@@ -36,18 +36,25 @@ def suite_code(name):
                          (b"desk('app:tasks');winTap('ram')", b"desk('app:tasks');winTap('summary');winTap('ram')")]:
             assert js.count(old) == 1
             js = js.replace(old, new)
+        if version == '04':
+            # R2-05: keep the reading position, not a detached tool's citation.
+            old = b"front()===pdf&&$('.cite')&&document.activeElement.dataset.a==='tool'"
+            new = b"front()===pdf&&!$('.front .cite,.front .helper')&&pdf.highlight===-1&&!pdf.result&&document.activeElement.dataset.a==='tool'&&readingRow04()"
+            assert js.count(old) == 1
+            js = js.replace(old, new) + b'\n' + checked(root / 'tests' / 'reading04.js').read_bytes()
     return js
 
 
 def main():
     suites = ('context03', 'concept03', 'concept02', 'acceptance', 'regression')
     expanded = suites + ('stability031', 'journeys031', 'focus031')
+    current = expanded + ('near04', 'island04', 'cross04', 'return04', 'consent04', 'boundaries04')
     cli = argparse.ArgumentParser(allow_abbrev=False)
     versions = cli.add_mutually_exclusive_group()
     versions.add_argument('--baseline', action='store_true', help='reference Concept 02')
     versions.add_argument('--candidate', action='store_true', help='Concept 03.1; default is reference 03')
     versions.add_argument('--concept04', action='store_true', help='Concept 04 under test')
-    cli.add_argument('--suite', choices=expanded, action='append')
+    cli.add_argument('--suite', choices=current, action='append')
     args = cli.parse_args()
     # Never resolve an untrusted TEMP path or ask Python to probe fallback drives.
     out = root / 'target'
@@ -72,9 +79,9 @@ def main():
     elif not args.concept04:
         assert digest == 'fab953301ea12e38631c67e51d68ba0094b3f166a3297d4aff9b067570b5ecfa'
     print(source.name, digest)
-    default = suites[:2] if args.baseline else expanded if args.candidate or args.concept04 else suites
+    default = {'02': suites[:2], '03': suites, '03.1': expanded, '04': current}[version]
     for name in args.suite or default:
-        block = b'\n;/* local tests */\n' + suite_code(name) + b'\n'
+        block = b'\n;/* local tests */\n' + suite_code(name, version) + b'\n'
         data = page.replace(b'</script>', block + b'</script>')
         assert data.count(block) == 1 and data.replace(block, b'') == page
         offline(data)
