@@ -1,0 +1,563 @@
+//! Regression cases preserved from the immutable 03 host. Tests do not invoke
+//! product commands directly: controls and the local thread queue deliver them.
+use super::checks::{click, send, start};
+use super::*;
+use Role::*;
+use std::{cell::Cell, rc::Rc};
+use windows::Win32::System::Threading::{
+    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources, GetProcessHandleCount,
+};
+
+fn key(app: &Host, key: VIRTUAL_KEY, message: u32, repeat: bool) {
+    let mut m = MSG::default();
+    // Restrict both ends of this private queue operation to our focused child.
+    unsafe {
+        let c = GetFocus();
+        assert!(alive(c) && ROLES.iter().any(|&r| IsChild(app.root(r), c).as_bool()));
+        PostMessageW(
+            Some(c),
+            message,
+            WPARAM(key.0 as usize),
+            LPARAM(if repeat { 0x40000001 } else { 1 }),
+        )
+        .unwrap();
+        assert!(PeekMessageW(&mut m, Some(c), message, message, PM_REMOVE).as_bool());
+        assert_eq!((m.hwnd, m.wParam), (c, WPARAM(key.0 as usize)));
+    }
+    app.dispatch(&m);
+}
+fn press(app: &Host, k: VIRTUAL_KEY) {
+    key(app, k, WM_KEYDOWN, false);
+    key(app, k, WM_KEYUP, false);
+}
+fn choose(h: HWND, id: i32, n: u8) {
+    let c = child(h, id);
+    assert_eq!(send(c, CB_SETCURSEL, n as usize, 0), n as isize);
+    send(
+        h,
+        WM_COMMAND,
+        id as usize | ((CBN_SELCHANGE as usize) << 16),
+        c.0 as isize,
+    );
+    assert_eq!(send(c, CB_GETCURSEL, 0, 0), n as isize);
+}
+fn open_desk() -> Rc<Host> {
+    let a = start();
+    click(a.root(Receipt), 113);
+    assert_eq!(a.active(), Some(Desk));
+    a
+}
+#[test]
+fn queued_space_cancel_and_shortcut_identity() {
+    paint::TEST_HC.set(Some(false));
+    let a = open_desk();
+    let h = a.root(Desk);
+    let writes = Rc::new(Cell::new(0));
+    let calls = writes.clone();
+    a.writer.replace(Some(Box::new(move |_| {
+        calls.set(calls.get() + 1);
+        true
+    })));
+    let (r, b) = (child(h, 201), child(h, 202));
+    let count = a.activations.get();
+    assert_eq!(unsafe { GetFocus() }, r);
+    key(&a, VK_SPACE, WM_KEYDOWN, false);
+    press(&a, VK_TAB);
+    key(&a, VK_SPACE, WM_KEYUP, false);
+    assert_eq!(unsafe { GetFocus() }, b);
+    assert_eq!(a.activations.get(), count);
+    a.shifted.set(true);
+    press(&a, VK_TAB);
+    a.shifted.set(false);
+    assert_eq!(unsafe { GetFocus() }, r);
+    click(h, 203);
+    assert!(focus(r));
+    a.control.set(true);
+    key(&a, VK_SPACE, WM_KEYDOWN, false);
+    press(&a, VK_DOWN);
+    key(&a, VK_SPACE, WM_KEYUP, false);
+    assert_eq!(a.activations.get(), count, "reordering opened a document");
+    assert_eq!(unsafe { GetFocus() }, r);
+    assert!(child_box(h, b).bottom <= child_box(h, r).top);
+    a.control.set(false);
+    click(h, 208);
+    let apply = child(h, 209);
+    assert!(focus(apply));
+    key(&a, VK_SPACE, WM_KEYDOWN, false);
+    send(h, WM_CANCELMODE, 0, 0);
+    key(&a, VK_SPACE, WM_KEYUP, false);
+    assert_eq!(writes.get(), 0, "cancelled Apply wrote settings");
+    assert!(shown(apply) && unsafe { GetFocus() } == apply);
+    assert_eq!(send(child(h, 208), BM_GETCHECK, 0, 0), 1);
+    press(&a, VK_SPACE);
+    assert_eq!(writes.get(), 1);
+    assert!(a.desk.saved().book_first);
+    assert!(focus(r));
+    a.menu_choice.set(Some(1));
+    a.shifted.set(true);
+    press(&a, VK_F10);
+    a.shifted.set(false);
+    assert_eq!(
+        (a.desk.saved().receipt_mode, a.desk.saved().book_mode),
+        (1, 0)
+    );
+    raster::check_original_receipt(h);
+    assert_eq!(writes.get(), 2);
+    click(h, 204);
+    assert_eq!(a.desk.saved().receipt_mode, 0);
+    assert!(focus(r));
+    press(&a, VK_RETURN);
+    assert_eq!(a.active(), Some(Receipt));
+    assert_eq!(a.activations.get(), count + 1);
+    a.shutdown();
+}
+#[test]
+fn deliberate_consent_and_revocation_on_press() {
+    let a = open_desk();
+    click(a.root(Desk), 202);
+    let h = a.root(Book);
+    let book = a.entry(Book).unwrap();
+    let doc = book.doc.as_ref().unwrap();
+    let edit = child(h, 105);
+    let original = get_text(edit);
+    click(h, 107);
+    assert!(focus(child(h, 108)));
+    key(&a, VK_RETURN, WM_KEYDOWN, false);
+    assert_eq!(unsafe { GetFocus() }, child(h, 110));
+    assert!(focus(child(h, 111)));
+    key(&a, VK_RETURN, WM_KEYDOWN, true);
+    assert_eq!(doc.timer_id(), 0);
+    key(&a, VK_RETURN, WM_KEYUP, false);
+    press(&a, VK_ESCAPE);
+    assert_eq!(doc.timer_id(), 0);
+    for id in [112, 107] {
+        click(h, 108);
+        click(h, 111);
+        let job = doc.timer_id();
+        assert_ne!(job, 0);
+        assert!(focus(child(h, id)));
+        key(&a, VK_SPACE, WM_KEYDOWN, false);
+        assert_eq!(
+            doc.timer_id(),
+            0,
+            "Space held across timer permitted a result"
+        );
+        let status = get_text(child(h, 109));
+        send(h, WM_TIMER, job, 0);
+        key(&a, VK_SPACE, WM_KEYUP, false);
+        assert_eq!(get_text(child(h, 109)), status);
+        assert_eq!(get_text(edit), original);
+    }
+    a.shutdown();
+}
+thread_local! {
+    static ORIGINAL:Cell<WNDPROC>=const{Cell::new(None)};
+    static REFUSALS:Cell<u32>=const{Cell::new(0)};
+}
+// Change the actual WINDOWPOS, not SetWindowPos's success code. Only attached
+// synchronously to a hidden HWND belonging to this test thread.
+unsafe extern "system" fn narrower(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg == WM_WINDOWPOSCHANGING && l.0 != 0 && REFUSALS.get() > 0 {
+        let pos = unsafe { &mut *(l.0 as *mut WINDOWPOS) };
+        if !pos.flags.contains(SWP_NOSIZE) && pos.cx > 1 {
+            pos.cx -= 1;
+            REFUSALS.set(REFUSALS.get() - 1);
+        }
+    }
+    unsafe { CallWindowProcW(ORIGINAL.get(), h, msg, w, l) }
+}
+pub(super) fn refuse(h: HWND, n: u32, action: impl FnOnce()) {
+    assert!(alive(h) && ORIGINAL.get().is_none());
+    let proc = narrower as *const () as isize;
+    let old = unsafe { SetWindowLongPtrW(h, GWLP_WNDPROC, proc) };
+    assert_ne!(old, 0);
+    // Nonzero previous value from GWLP_WNDPROC, passed only to CallWindowProcW.
+    ORIGINAL.set(unsafe { std::mem::transmute::<isize, WNDPROC>(old) });
+    REFUSALS.set(n);
+    action();
+    assert_eq!(unsafe { SetWindowLongPtrW(h, GWLP_WNDPROC, old) }, proc);
+    ORIGINAL.set(None);
+    assert!(REFUSALS.get() < n);
+}
+#[test]
+fn compensate_partial_placement_and_retry_close() {
+    let a = start();
+    let (r, b) = (a.root(Receipt), a.root(Book));
+    let frames = || [frame(r), frame(b)];
+    let original = frames();
+    refuse(b, 1, || click(r, 100));
+    assert!(!a.paired());
+    assert_eq!(frames(), original);
+    refuse(b, 10, || {
+        click(r, 100);
+        assert!(a.paired());
+        assert_ne!(frames()[1], original[1]);
+        send(r, WM_CLOSE, 0, 0);
+        assert!(a.paired() && alive(r));
+    });
+    click(r, 101);
+    assert!(!a.paired());
+    assert_eq!(frames(), original);
+    assert_eq!(unsafe { GetFocus() }, child(r, 100));
+    a.entry(Book).unwrap().minimized.set(true);
+    click(r, 100);
+    assert!(a.paired());
+    assert!(!a.entry(Book).unwrap().minimized.get());
+    click(r, 101);
+    assert!(a.entry(Book).unwrap().minimized.get());
+    a.shutdown();
+}
+#[test]
+fn failed_dpi_recovers_on_real_resize() {
+    let a = open_desk();
+    let h = a.root(Desk);
+    let mut rect = frame(h).unwrap();
+    rect.right += 48;
+    let dpi = a.entry(Desk).unwrap().dpi.get() as usize;
+    let notify = || {
+        send(
+            h,
+            WM_DPICHANGED,
+            dpi | (dpi << 16),
+            (&rect as *const RECT) as isize,
+        )
+    };
+    refuse(h, 10, || {
+        notify();
+    });
+    assert_ne!(frame(h), Some(rect));
+    click(h, 203);
+    let can_apply = || unsafe { IsWindowEnabled(child(h, 209)) }.as_bool();
+    assert!(!can_apply());
+    assert!(get_text(child(h, 213)).contains("Не удалось"));
+    assert!(move_to(h, rect));
+    assert_eq!(frame(h), Some(rect));
+    assert!(can_apply(), "resize did not recover");
+    a.shutdown();
+}
+#[test]
+fn child_refusal_preserves_draft_and_undo() {
+    let a = open_desk();
+    let h = a.root(Desk);
+    let r = child(h, 201);
+    let defaults = a.desk.saved();
+    click(h, 203);
+    choose(h, 206, 0);
+    click(h, 209);
+    let saved = a.desk.saved();
+    assert_ne!(saved, defaults);
+    click(h, 203);
+    choose(h, 206, 1);
+    refuse(r, 12, || click(h, 209));
+    assert!(shown(child(h, 210)));
+    assert_eq!(send(child(h, 206), CB_GETCURSEL, 0, 0), 1);
+    assert_eq!(a.desk.saved(), saved);
+    press(&a, VK_ESCAPE);
+    refuse(r, 12, || click(h, 204));
+    assert_eq!(a.desk.saved(), saved);
+    click(h, 204);
+    assert_eq!(a.desk.saved(), defaults);
+    a.shutdown();
+}
+fn at(x: i32, y: i32) -> isize {
+    (x as u16 as isize) | ((y as u16 as isize) << 16)
+}
+#[test]
+fn drag_and_reopen_no_capture_or_resource_growth() {
+    let a = open_desk();
+    let h = a.root(Desk);
+    click(h, 203);
+    let (r, b) = (child(h, 201), child(h, 202));
+    let rb = child_box(h, b);
+    let drop = at(rb.left + 9, rb.top + 9);
+    let before = a.activations.get();
+    for cancel in 0..4 {
+        send(r, WM_LBUTTONDOWN, 1, at(9, 9));
+        assert_eq!(unsafe { GetCapture() }, h);
+        send(h, WM_MOUSEMOVE, 1, drop);
+        if cancel == 0 {
+            press(&a, VK_ESCAPE);
+        }
+        if cancel == 1 {
+            unsafe { ReleaseCapture() }.unwrap();
+        }
+        send(
+            h,
+            WM_LBUTTONUP,
+            0,
+            if cancel == 2 { at(-20, -20) } else { drop },
+        );
+        assert_ne!(unsafe { GetCapture() }, h);
+        assert_eq!(a.activations.get(), before);
+        assert_eq!(child_box(h, r).top > child_box(h, b).top, cancel == 3);
+    }
+    let mut client = RECT::default();
+    unsafe { GetClientRect(h, &mut client) }.unwrap();
+    let grip = layout::plan(client, 96, Default::default(), true).grips[1];
+    for (y, n) in [(client.bottom - 5, 3), (5, 0)] {
+        send(h, WM_LBUTTONDOWN, 1, at(grip.left + 5, grip.top + 5));
+        assert_eq!(unsafe { GetCapture() }, h);
+        send(h, WM_LBUTTONUP, 0, at(client.right / 2, y));
+        assert_eq!(send(child(h, 206), CB_GETCURSEL, 0, 0), n);
+    }
+    click(h, 209);
+    let saved = a.desk.saved();
+    assert!(saved.book_first);
+    send(h, WM_CLOSE, 0, 0);
+    let cycle = || {
+        click(a.root(Receipt), 113);
+        let h = a.root(Desk);
+        assert_eq!(saved, a.desk.saved());
+        click(h, 203);
+        send(child(h, 201), WM_LBUTTONDOWN, 1, at(9, 9));
+        assert_eq!(unsafe { GetCapture() }, h);
+        send(h, WM_CLOSE, 0, 0);
+        assert!(!alive(h));
+        assert_eq!(unsafe { GetCapture() }, HWND::default());
+    };
+    let resources = || unsafe {
+        assert!(GdiFlush().as_bool());
+        let p = GetCurrentProcess();
+        let mut handles = 0;
+        GetProcessHandleCount(p, &mut handles).unwrap();
+        (
+            GetGuiResources(p, GR_GDIOBJECTS),
+            GetGuiResources(p, GR_USEROBJECTS),
+            handles,
+        )
+    };
+    for _ in 0..4 {
+        cycle();
+    }
+    let start = resources();
+    assert!(start.0 > 0 && start.1 > 0 && start.2 > 0);
+    for _ in 0..32 {
+        cycle();
+    }
+    assert_eq!(resources(), start, "GDI/USER/handles grew");
+    click(a.root(Receipt), 113);
+    click(a.root(Desk), 204);
+    assert_eq!(a.desk.saved(), Default::default());
+    a.shutdown();
+}
+fn inside(r: RECT, b: RECT) -> bool {
+    r.left >= b.left
+        && r.top >= b.top
+        && r.right <= b.right
+        && r.bottom <= b.bottom
+        && r.right > r.left
+        && r.bottom > r.top
+}
+fn disjoint(a: RECT, b: RECT) -> bool {
+    a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top
+}
+#[test]
+fn real_hwnd_matrix_192_and_glyphs() {
+    paint::TEST_HC.set(Some(false));
+    let a = open_desk();
+    let h = a.root(Desk);
+    click(h, 203);
+    click(h, 208);
+    let mut client = RECT::default();
+    unsafe { GetClientRect(h, &mut client) }.unwrap();
+    let f = frame(h).unwrap();
+    let (dw, dh) = (
+        f.right - f.left - client.right,
+        f.bottom - f.top - client.bottom,
+    );
+    let mut n = 0;
+    for dpi in [96, 120, 144, 192] {
+        for (x, y, w, height) in [(0, 0, 400, 320), (0, 0, 1366, 768), (-1250, 73, 840, 562)] {
+            let (cx, cy) = (px(w, dpi), px(height, dpi));
+            let goal = RECT {
+                left: x,
+                top: y,
+                right: x + cx + dw,
+                bottom: y + cy + dh,
+            };
+            // Injected DPI does not rescale the real nonclient area. First test
+            // a legal outer suggestion, then the exact client size as in 03.
+            let mut min = RECT {
+                right: px(400, dpi),
+                bottom: px(320, dpi),
+                ..Default::default()
+            };
+            unsafe {
+                AdjustWindowRectExForDpi(
+                    &mut min,
+                    WS_OVERLAPPEDWINDOW,
+                    false,
+                    WINDOW_EX_STYLE::default(),
+                    dpi,
+                )
+            }
+            .unwrap();
+            let (mx, my) = (min.right - min.left, min.bottom - min.top);
+            let suggestion = RECT {
+                left: x,
+                top: y,
+                right: x
+                    + (cx + dw)
+                        .max(mx)
+                        .min(unsafe { GetSystemMetrics(SM_CXMAXTRACK) }),
+                bottom: y
+                    + (cy + dh)
+                        .max(my)
+                        .min(unsafe { GetSystemMetrics(SM_CYMAXTRACK) }),
+            };
+            send(
+                h,
+                WM_DPICHANGED,
+                (dpi | (dpi << 16)) as usize,
+                (&suggestion as *const RECT) as isize,
+            );
+            assert_eq!(frame(h), Some(suggestion), "suggested DPI frame lost");
+            let mut limits = MINMAXINFO::default();
+            send(
+                h,
+                WM_GETMINMAXINFO,
+                0,
+                (&mut limits as *mut MINMAXINFO) as isize,
+            );
+            assert_eq!((limits.ptMinTrackSize.x, limits.ptMinTrackSize.y), (mx, my));
+            unsafe {
+                SetWindowPos(
+                    h,
+                    None,
+                    x,
+                    y,
+                    cx + dw,
+                    cy + dh,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING,
+                )
+            }
+            .unwrap();
+            assert_eq!(frame(h), Some(goal));
+            unsafe { GetClientRect(h, &mut client) }.unwrap();
+            assert_eq!((client.right, client.bottom), (cx, cy));
+            for system in 0..4 {
+                choose(h, 205, system);
+                for islands in 0..4 {
+                    choose(h, 206, islands);
+                    let view = crate::model::Settings {
+                        system,
+                        islands,
+                        captions: true,
+                        ..Default::default()
+                    };
+                    let plan = layout::plan(client, dpi, view, true);
+                    let mut boxes = Vec::new();
+                    assert!(
+                        unsafe { IsWindowEnabled(child(h, 209)) }.as_bool(),
+                        "{system}/{islands} dpi={dpi}"
+                    );
+                    for id in 201..=217 {
+                        let c = child(h, id);
+                        assert!(shown(c), "missing {id}");
+                        let r = child_box(h, c);
+                        let band = match id {
+                            201 | 202 | 214 | 215 => plan.islands,
+                            203 | 204 => plan.system,
+                            _ => plan.work,
+                        };
+                        assert!(inside(r, band), "id={id} {r:?} outside {band:?}");
+                        let p = if id <= 215 {
+                            plan.cells[(id - 201) as usize]
+                        } else {
+                            plan.extra[(id - 216) as usize]
+                        };
+                        if matches!(id, 205 | 206) {
+                            assert_eq!((r.left, r.top, r.right), (p.left, p.top, p.right));
+                        } else {
+                            assert_eq!(r, p);
+                        }
+                        assert!(
+                            boxes.iter().all(|&b| disjoint(b, r)),
+                            "overlap {id} {r:?} {boxes:?}"
+                        );
+                        boxes.push(r);
+                    }
+                    for id in [201, 202] {
+                        raster::check_labelled(h, id, dpi);
+                    }
+                    assert!((218..=223).all(|id| !shown(child(h, id))));
+                    click(h, 209);
+                    assert_eq!(a.desk.saved(), view);
+                    let idle = layout::plan(client, dpi, view, false);
+                    let mut visible = Vec::new();
+                    for id in 213..=223 {
+                        let control = child(h, id);
+                        if matches!(id, 216 | 217) {
+                            assert!(!shown(control));
+                            continue;
+                        }
+                        let bounds = child_box(h, control);
+                        let expected = if id <= 215 {
+                            idle.cells[(id - 201) as usize]
+                        } else {
+                            idle.extra[(id - 216) as usize]
+                        };
+                        assert!(
+                            shown(control)
+                                && inside(
+                                    bounds,
+                                    if matches!(id, 214 | 215) {
+                                        idle.islands
+                                    } else {
+                                        idle.work
+                                    }
+                                ),
+                            "workspace {id} {bounds:?}"
+                        );
+                        assert_eq!(bounds, expected, "workspace {id}");
+                        if matches!(id, 213 | 222) {
+                            let mut text: Vec<u16> = get_text(control).encode_utf16().collect();
+                            let mut rect = RECT {
+                                right: bounds.right - bounds.left,
+                                ..Default::default()
+                            };
+                            let font = send(control, WM_GETFONT, 0, 0);
+                            assert_ne!(font, 0);
+                            // Select the actual control font into a private memory DC.
+                            let height = unsafe {
+                                let dc = CreateCompatibleDC(None);
+                                assert!(!dc.is_invalid());
+                                let prior = SelectObject(dc, HGDIOBJ(font as *mut _));
+                                let n = DrawTextW(
+                                    dc,
+                                    &mut text,
+                                    &mut rect,
+                                    DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+                                );
+                                SelectObject(dc, prior);
+                                let _ = DeleteDC(dc);
+                                n
+                            };
+                            assert!(
+                                height > 0
+                                    && height <= bounds.bottom - bounds.top
+                                    && rect.right <= bounds.right - bounds.left,
+                                "clipped cue: {id} dpi={dpi}, {height}, {bounds:?}"
+                            );
+                        }
+                        assert!(
+                            visible.iter().all(|&b| disjoint(b, bounds)),
+                            "workspace overlap {id}"
+                        );
+                        visible.push(bounds);
+                    }
+                    click(h, 204);
+                    assert_eq!(a.desk.saved(), Default::default());
+                    click(h, 203);
+                    click(h, 208);
+                    choose(h, 205, system);
+                    n += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(n, 192);
+    press(&a, VK_ESCAPE);
+    assert_eq!(a.desk.saved(), Default::default());
+    a.shutdown();
+}

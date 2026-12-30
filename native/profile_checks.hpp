@@ -64,6 +64,33 @@ void write() {
     }
     std::puts("PASS isolated profile: exclusive writer, validation, short write/flush/replace failures, byte-exact retry and Undo");
 }
+// Exercise the opposite of every saved field through the desk, then restore
+// in a fresh process. Only this test process is connected to file storage.
+void alternate(bool restart) {
+    constexpr Settings03 alt{3,1,true,false,false,GlyphMode::mono,GlyphMode::original};
+    TestProfile p; CHECK(p.open()); Settings03 got{}; CHECK(p.load(got));
+    CHECK(got==(restart ? alt : specimen));
+    App app(GetModuleHandleW(nullptr)); int writes=0;
+    auto& d=app.desk;
+    d.port.commit=[&](const Settings03& s){++writes;return p.commit(s);};
+    d.port.menu=[](int id,GlyphMode){return id==201?2:1;};
+    auto h=islands_test::start(app,got);
+    if (!restart) {
+        click(h,203); choose(h,205,3); choose(h,206,1); click(h,207); click(h,208);
+        d.port.ctrlDown=[]{return true;}; SetFocus(item(h,201)); keyPress(app,VK_UP);
+        for (int id:{201,202}) SendMessageW(h,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(item(h,id)),-1);
+        CHECK(!writes); click(h,209); CHECK(writes==1 && d.saved()==alt);
+    } else {
+        CHECK(!writes && !IsWindowEnabled(item(h,204)) && !app.connected && !app.snapshot);
+        click(h,203); assertLayout(h,3,1,true);
+        CHECK(SendMessageW(item(h,207),BM_GETCHECK,0,0)==BST_CHECKED);
+        CHECK(SendMessageW(item(h,208),BM_GETCHECK,0,0)==BST_UNCHECKED);
+        CHECK(bounds(item(h,201)).bottom<=bounds(item(h,202)).top);
+        keyPress(app,VK_ESCAPE); CHECK(!writes);
+    }
+    islands_test::finish(app);
+    std::puts(restart ? "PASS alternative restored: all fields" : "PASS alternative Apply: all fields");
+}
 void read(bool damaged) {
     TestProfile p; CHECK(p.open()); Settings03 got=damaged?specimen:Settings03{};
     const auto before=bytes(); CHECK(p.load(got)==!damaged);

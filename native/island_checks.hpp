@@ -87,6 +87,21 @@ void gestures() {
     CHECK(routeInput(app,space) && opened==0);
     SetFocus(a);keyPress(app,VK_SPACE);CHECK(opened==1);opened=0;
     click(h,203);
+    // Ctrl held before Space. Reordering must consume any pending activation.
+    d.port.ctrlDown=[]{return true;}; SetFocus(a); space.hwnd=a; space.message=WM_KEYDOWN;
+    CHECK(routeInput(app,space)); keyPress(app,VK_DOWN);
+    CHECK(GetFocus()==a && bounds(b).bottom<=bounds(a).top);
+    space.message=WM_KEYUP; CHECK(routeInput(app,space));
+    const bool onlyMoved=opened==0 && !writes && GetFocus()==a;
+    keyPress(app,VK_UP); d.port.ctrlDown=[]{return false;};
+    click(h,208); space.hwnd=item(h,209); SetFocus(space.hwnd); space.message=WM_KEYDOWN;
+    CHECK(routeInput(app,space)); SendMessageW(h,WM_CANCELMODE,0,0);
+    space.message=WM_KEYUP; CHECK(routeInput(app,space));
+    const bool onlyCancelled=!writes && shown(item(h,209)) && GetFocus()==space.hwnd &&
+        SendMessageW(item(h,208),BM_GETCHECK,0,0)==BST_CHECKED && d.saved()==Settings03{};
+    std::fprintf(stderr,"Space interrupted: open count %d; cancelled Apply writes %d\n",opened,writes);
+    CHECK(onlyMoved && onlyCancelled);
+    keyPress(app,VK_ESCAPE);click(h,203);
     const auto box=[&](HWND c){auto r=bounds(c);MapWindowPoints(nullptr,h,reinterpret_cast<POINT*>(&r),2);return r;};
     const auto center=[&](HWND c){const auto r=box(c);return MAKELPARAM((r.left+r.right)/2,(r.top+r.bottom)/2);};
     const auto begin=[&]{SendMessageW(a,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(9,9));CHECK(GetCapture()==h);};

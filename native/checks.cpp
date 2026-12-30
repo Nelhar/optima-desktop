@@ -257,6 +257,8 @@ int main(int argc,char** argv) {
         else if (flag("--gestures")) islands_test::gestures();
         else if (flag("--mapping")) raster_test::mapping();
         else if (flag("--profile-read")) profile_test::read(false);
+        else if (flag("--profile-apply-alt")) profile_test::alternate(false);
+        else if (flag("--profile-read-alt")) profile_test::alternate(true);
         else if (flag("--profile-invalid")) profile_test::read(true);
         else if (flag("--frame-wide") || flag("--frame-min")) raster_test::frame(flag("--frame-min"));
         else return 2;

@@ -1,0 +1,163 @@
+"""Sensitivity checks on private copies. No edits to the checkout or GUI launch."""
+from pathlib import Path
+import argparse
+import hashlib
+import os
+import re
+import runpy
+import secrets
+import subprocess
+import sys
+
+
+CASES = {
+    'stale-consent': ('win/docs.rs', 'super::renew_button(self.root.get(), ALLOW, subclass_button)',
+                      'Some(self.control(ALLOW))', 'stale permission read new request'),
+    'stale-enter': ('win/workspace.rs', 'super::super::renew_button(token.0, id, subclass).is_some()',
+                    'alive(self.control(id))', 'queued Enter reached successor'),
+    'pair-conflict': ('win/pair.rs', 'self.recover_frame() && self.restore_pair(Some(closing))',
+                      'self.restore_pair(Some(closing))', 'stale compensation revived pair'),
+    'late-size': ('win/desk.rs', 'self.layout_feedback(placed, editing, token);',
+                  'self.layout_feedback(placed, editing, token); let before = client_rect(token.0);',
+                  'stale layout after nested resize: 220, event 12'),
+    'nested-size': ('win/desk.rs','if self.dpi.get() == dpi && before == client_rect(token.0) {',
+                    'if true {','stale layout after nested resize'),
+    'posted-permission': ('win/host.rs','if msg.message == WM_COMMAND\n            && msg.wParam.0 & 0xffff == 111',
+                          'if false && msg.message == WM_COMMAND && msg.wParam.0 & 0xffff == 111', 'stale permission read new request'),
+    'posted-allow-click': ('win/host.rs','if msg.message == BM_CLICK\n            && msg.hwnd != HWND::default()',
+                           'if false && msg.message == BM_CLICK && msg.hwnd != HWND::default()', 'stale permission read new request'),
+    'posted-click': ('win/host.rs','if msg.message == BM_CLICK\n            && let Some(desk)',
+                     'if false && msg.message == BM_CLICK && let Some(desk)','queued panel click reached successor'),
+    'no-warning': ('win/raster.rs','render_child(root, c, dc);',
+                   'if role != Role::Receipt || GetDlgCtrlID(c) != 109 { render_child(root, c, dc); }',
+                   'receipt ink mismatch: 109'),
+    'focus-only': ('win/workspace.rs','self.select_tile(Some(peer));\n        }\n    }\n\n    pub(super) fn tile_menu',
+                   '}\n    }\n\n    pub(super) fn tile_menu','arrow selection mismatch'),
+    'late-launch': ('win/host.rs','let _ = unsafe { DestroyWindow(e.h) };', 'let _ = e.h;',
+                    'late launch left a new window'),
+    'blank-fields': ('win/raster.rs','render_child(root, c, dc);',
+                     'if role != Role::Receipt || !matches!(GetDlgCtrlID(c), 103|104) { render_child(root, c, dc); }',
+                     'receipt ink mismatch: 103'),
+    'blank-date': ('win/raster.rs','render_child(root, c, dc);',
+                   'if role != Role::Receipt || GetDlgCtrlID(c) != 104 { render_child(root, c, dc); }',
+                   'receipt ink mismatch: 104'),
+    'refusal': ('win/host.rs','if self.hidden && self.deny_activation.get() {',
+                'if self.hidden && self.deny_activation.get() { w.minimized.set(false);', 'refused switch restored book'),
+    'focus-rollback': ('win/host.rs', 'self.pending_frame.set(Some(state));', 'let _ = state;', 'partial switch after focus refusal'),
+    'lost-retry': ('win/host.rs', 'self.recover_frame();', 'self.recover_frame(); self.pending_frame.set(None);', 'missing recovery notice'),
+    'lost-selection': ('win/desk.rs','let selection = self.workspace.selected.get();',
+                       'let selection:Option<i32> = None;', 'hide rollback lost selection'),
+    'direction': ('win/workspace.rs','if direction.0 as usize != key {',
+                  'if false && direction.0 as usize != key {', 'arrow left axis or wrapped'),
+    'narrow-gap': ('win/layout.rs','px(26 + 44 * offset)', 'px(26 + 40 * offset)', 'narrow tile gap'),
+    'static-hit': ('win/steps.rs','matches!(id, 211..=215 | 222 | 223)', 'matches!(id, 211..=215)',
+                   'caption swallowed background click: 222'),
+    'tile-selection': ('win/workspace.rs', 'state |= ODS_SELECTED.0;', 'state |= 0;', 'tile state collapsed'),
+    'tile-identity': ('win/workspace.rs', 'let doc = RECEIPT + index as i32;',
+                      'let doc = RECEIPT + (1-index) as i32;', 'no matching glyph on labelled 201'),
+    'panel-in-editor': ('win/layout.rs', 'p.extra[2..].fill(RECT::default());', '',
+                        'workspace control inside editor: 220'),
+    'single-opens': ('win/workspace.rs', 'if code == BN_DOUBLECLICKED {',
+                      'if code == BN_CLICKED || code == BN_DOUBLECLICKED {',
+                      'test win::workspace_tests::workspace_tiles_select_move_and_open ... FAILED'),
+    'stale-frame': ('win/steps.rs', 'parts.next().and_then(|s| s.parse::<u32>().ok()) != Some(self.revision)',
+                    'parts.next().is_none()', 'replayed input'),
+    # Disable the tests, not the placement-failure fixture shared with workspace_tests.
+    'missing-parity': ('win/parity.rs', '#[test]', '#[cfg(any())]',
+                       'Missing or duplicated mandatory test: win::parity::'),
+    'swapped-icons': ('win/paint.rs', 'if id == 201 {\n        let paper',
+                      'if id == 202 {\n        let paper', 'glyph ID 201'),
+    'lost-separate': ('model.rs', 'self.separate as u8,', '0,',
+                      'test op03_exact_records_and_corruption ... FAILED'),
+    'late-space': ('win/docs.rs', 'if bit == KEY_SPACE && !revoke_now {',
+                   'if bit == KEY_SPACE {', 'Space held across timer permitted a result'),
+    'cancel-apply': ('win/desk.rs', 'WM_CANCELMODE | WM_CLOSE => {\n                self.cancel_press();',
+                     'WM_CANCELMODE | WM_CLOSE => {', 'cancelled Apply wrote settings'),
+    'lost-generation': ('win/host.rs', 'self.activate_target(role, Some(epoch))',
+                        'self.activate_target(role, self.entry(role).map(|w|w.epoch).or(Some(epoch)))', 'stale task activated successor'),
+    'session-write': ('model.rs', 'if next.settings != self.saved.settings && !write(next.settings) {',
+                      'if !write(next.settings) {', 'session-only change reached OP03'),
+    'missing-steps': ('win/steps.rs', '#[cfg(test)]\nmod tests {',
+                      '#[cfg(any())]\nmod tests {', 'Missing or duplicated mandatory test: win::steps::'),
+    'sticky-frame': ('win/host.rs', 'e.frame_ok.set(true);', '', 'resize did not recover'),
+}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    for key in ('rust-bin', 'llvm-bin', 'registry'):
+        parser.add_argument('--' + key, required=True, type=Path)
+    opts = parser.parse_args()
+    src = Path(__file__).absolute().parent
+    target = src.parent / 'target'
+    if not sys.flags.isolated or not sys.dont_write_bytecode or src.drive != 'F:' or src.resolve() != src:
+        sys.exit('Expected F: and isolated Python -I -B')
+    if Path(sys.executable).resolve().drive not in ('E:', 'F:') or Path.cwd() != src.parent:
+        sys.exit('Unexpected interpreter or checkout')
+    variables = 'HOME USERPROFILE TEMP TMP TMPDIR APPDATA LOCALAPPDATA XDG_CACHE_HOME'.split()
+    if target.resolve(strict=True) != target or any(Path(os.environ[k]) != target for k in variables[:7]):
+        sys.exit('Expected private environment under target')
+    checked = runpy.run_path(str(src / 'build.py'))['checked']
+    work = target / ('controls-' + secrets.token_hex(6))
+    work.mkdir()
+    private = work / 'target'
+    private.mkdir()
+    copy = work / 'rust'
+    print('Controls:', work, flush=True)
+    names = ['build.py', 'Cargo.toml', 'Cargo.lock', 'tests/contracts.rs']
+    names.extend(f'tests/fixtures/{n}.bin' for n in ('a', 'b', 'future'))
+    names.extend(f'src/{n}.rs' for n in ('lib', 'main', 'model', 'check_main'))
+    names.extend(f'src/win/{n}.rs' for n in 'mod checks parity profile_test raster desk docs host layout paint pair steps workspace workspace_tests'.split())
+    original = {name: checked(src / name).read_bytes() for name in names}
+    for name, data in original.items():
+        path = copy / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        checked(path.parent)
+        with path.open('xb') as f:
+            f.write(data)
+    env = dict.fromkeys(variables, str(checked(private)))
+    env['PATH'] = str(checked(Path(sys.executable)).parent)
+    cmd = [sys.executable, '-I', '-B', '-S', '-X', 'utf8', str(copy / 'build.py'), '--mode', 'test']
+    for key, path in vars(opts).items():
+        cmd.extend(['--' + key.replace('_', '-'), str(checked(path))])
+    with (work / 'run.log').open('x', encoding='utf-8') as report:
+        def log(line):
+            print(line, flush=True)
+            print(line, file=report, flush=True)
+
+        for name in sorted(original):
+            print(hashlib.sha256(original[name]).hexdigest(), name, file=report)
+        for case in ['original', *CASES, 'restored']:
+            if case in CASES:
+                module, before, after, required = CASES[case]
+                name = 'src/' + module
+                path = checked(copy / name)
+                content = original[name].decode().replace('\r\n', '\n')
+                expected_count = 7 if case == 'missing-parity' else 1
+                if content.count(before) != expected_count:
+                    sys.exit(f'{case}: ambiguous mutation')
+                path.write_bytes(content.replace(before, after).encode())
+            proc = subprocess.run(cmd, env=env, cwd=work, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, timeout=260)
+            with (work / f'{case}.txt').open('xb') as f:
+                f.write(proc.stdout)
+            result = proc.stdout.decode('utf-8', 'replace')
+            if case in CASES:
+                path.write_bytes(original[name])
+                if proc.returncode == 0 or required not in result or 'could not compile' in result:
+                    sys.exit(f'{case}: expected refusal not verified. See {work}/{case}.txt')
+                log(f'{case}: rejected ({proc.returncode}): {required}')
+            else:
+                if proc.returncode or 'Verified ' not in result:
+                    sys.exit(f'{case}: baseline failed. See {work}/{case}.txt')
+                log(f'{case}: {result.splitlines()[-1]}')
+                if case == 'original':
+                    key = re.search(r'rust-([a-f0-9]{12})[\\/]log-', result)[1]
+                    cmd.extend(['--cache', key])
+        if any(checked(root / k).read_bytes() != v for k,v in original.items() for root in (src, copy)):
+            sys.exit('Source drift')
+        log(f'Unchanged inputs; {len(CASES)} expected refusals')
+
+
+if __name__ == '__main__':
+    main()

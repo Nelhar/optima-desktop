@@ -100,6 +100,7 @@ def main():
         '--profile-write': ('isolated profile:',), '--profile-read': ('new process:',),
         '--profile-invalid': ('invalid profile:',), '--profile-denied': ('no live builder handle',),
         '--profile-hardlink': ('hard-linked file:',), '--profile-busy': ('occupied temporary:',),
+        '--profile-apply-alt': ('alternative Apply:',), '--profile-read-alt': ('alternative restored:',),
     }
 
     verified = []
@@ -136,7 +137,8 @@ def main():
         raise SystemExit('Builder session leaked')
     verify('--profile-denied')
     if verified != ['', *['--profile-denied'] * 3, '--profile-write', '--profile-read',
-                    '--profile-hardlink', '--profile-busy', *['--profile-invalid'] * 7, '--profile-denied']:
+                    '--profile-hardlink', '--profile-busy', *['--profile-invalid'] * 7,
+                    '--profile-apply-alt', '--profile-read-alt', '--profile-denied']:
         raise SystemExit('FAIL incomplete checks: invocation order')
     if not opts.tests_only:
         build('main.cpp', 'OptimaDesktop.exe', ['-municode', '-mwindows'])
@@ -184,6 +186,10 @@ def exercise_profile(verify, profile, marker):
     checked(good).rename(profile)
     if checked(profile).read_bytes() != original:
         raise SystemExit('Profile fixture mismatch')
+    verify('--profile-apply-alt', marker)
+    verify('--profile-read-alt', marker)
+    if checked(profile).read_bytes() != record(b'OP03' + bytes([1, 3, 1, 1, 0, 0, 2, 1])):
+        raise SystemExit('FAIL alternative profile: incorrect record')
 
 
 if __name__ == '__main__':

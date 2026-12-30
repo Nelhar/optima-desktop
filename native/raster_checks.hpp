@@ -99,6 +99,14 @@ void glyphs() {
                 for (size_t i=0;i<mono.size();++i) different+=(mono[i]==0xf4f8fau)!=(receipt[i]==0xf4f8fau);
                 CHECK(different>20);
             }
+            // Independent landmarks: portrait paper crosses the centre; an open
+            // book is wider than tall, with a clear gutter between two pages.
+            const int mid=side/2;
+            const auto inkAt=[&](int x){return mono[(mid+MulDiv(1,dpi,96))*side+x]==0xf4f8fau;};
+            const bool receiptShape=(b-t)>(r-l) && inkAt(mid);
+            const bool bookShape=(r-l)>(b-t) && !inkAt(mid) &&
+                inkAt(mid-MulDiv(6,dpi,96)) && inkAt(mid+MulDiv(6,dpi,96));
+            CHECK(id==201 ? receiptShape : bookShape);
         }
     }
     const double ratio=(luminance(0xf4f8fa)+.05)/(luminance(0x365468)+.05);

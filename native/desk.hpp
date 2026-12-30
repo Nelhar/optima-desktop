@@ -644,6 +644,8 @@ inline bool Desk::shortcutKey(HWND focus, UINT message, WPARAM key, LPARAM flags
     const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
     const bool up = message == WM_KEYUP || message == WM_SYSKEYUP;
     if (!ready_ || (!down && !up)) return false;
+    // Cancel Space before shortcuts can consume an arrow or open a menu.
+    if (down && key != VK_SPACE) cancelPress();
     const bool repeat = (flags & 0x40000000L) != 0;
     if (key == VK_ESCAPE && drag_ != Drag::none && down) {
         cancelDrag();
@@ -779,7 +781,6 @@ inline bool Desk::route(const MSG& msg, bool backwards) {
     if (!down && !up) return false;
     const auto key = msg.wParam;
     const bool repeat = (msg.lParam & 0x40000000L) != 0;
-    if (down && key!=VK_SPACE) cancelPress();
     const auto focusCue = [&] { SendMessageW(handle, WM_CHANGEUISTATE, MAKEWPARAM(UIS_CLEAR, UISF_HIDEFOCUS), 0); };
     if (key == VK_TAB && down) {
         constexpr int count = sizeof(tabOrder) / sizeof(*tabOrder);
@@ -909,6 +910,7 @@ inline LRESULT CALLBACK Desk::shortcutProcedure(HWND hwnd, UINT message, WPARAM 
         if (id <= book) { self->contextMenu(hwnd, point(lp)); return 0; }
         break;
     case WM_CANCELMODE:
+        self->cancelPress();
         self->cancelDrag();
         break;
     case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
@@ -992,7 +994,10 @@ inline LRESULT CALLBACK Desk::procedure(HWND hwnd, UINT message, WPARAM wp, LPAR
     case WM_MOUSEMOVE: self->moveDrag(point(lp)); return 0;
     case WM_LBUTTONUP: self->finishDrag(point(lp)); return 0;
     case WM_CAPTURECHANGED: self->cancelDrag(); return 0;
-    case WM_CANCELMODE: self->cancelDrag(); break;
+    case WM_CANCELMODE:
+        self->cancelPress();
+        self->cancelDrag();
+        break;
     case WM_DRAWITEM:
         if (lp && self->drawButton(*reinterpret_cast<const DRAWITEMSTRUCT*>(lp))) return TRUE;
         break;
