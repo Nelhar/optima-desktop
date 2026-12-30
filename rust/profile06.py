@@ -12,8 +12,11 @@ import sys
 BASE_INPUTS = 'aa3abdd477a9ea3424f2ee521ae1d6fdab4771024ee9a7688f4ac099efc4a171'
 
 
-def control(use06):
-    if use06:
+def control(version):
+    if version == '07':
+        return ('control07-244265205b/rust',
+                '0dd495b343a4f3ea70599b7148777faf5fe35a74e483a25a5b57b55adee7e01a')
+    if version == '06':
         return ('control06-91a7656cc6/rust',
                 '47b2d1f5922989e7673de109b10b906e1c68a5d3c4bfb0f56c76f180948ffaf2')
     return 'control05-944d58a45f/rust', BASE_INPUTS
@@ -44,7 +47,14 @@ def insert(text, match, code, before=False):
     return text.replace(match, code + '\n' + match if before else match + '\n' + code)
 
 
-def instrument(name, data, probe):
+def instrument(name, data, probe, version='05'):
+    if version == '07' and name == 'src/win/host.rs':
+        text = data.decode().replace('\r\n', '\n')
+        for anchor, tag in [('let host = Rc::new(Self {', 'registered'),
+                            ('let w = Rc::new(Entry {', 'window'),
+                            ('w.ready.set(true);', 'controls')]:
+            text = insert(text, anchor, f'super::raster::point("{tag}");', True)
+        return text.encode()
     if name not in ('src/win/raster.rs', 'src/win/glass.rs', 'src/check_main.rs'):
         return data
     text = data.decode().replace('\r\n', '\n')
@@ -54,6 +64,9 @@ def instrument(name, data, probe):
                 text = insert(text, '        _ => {',
                               f'        (Some("--trace-{mode}-{case}" | "--move-{mode}-{case}"), None) => ({edit}, {glass}),', True)
     elif name == 'src/win/glass.rs':
+        if version == '07':
+            text = insert(text, 'let rt = factory.CreateDCRenderTarget(&props)?;',
+                          'super::raster::point("before_target");', True)
         text += '\nimpl Resources {pub(super) fn reset_probe(&self) { self.0.set(Cache::Cold); }}\n'
         for anchor, tag in [
             ('let d2d = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;', 'd2d'),
@@ -86,7 +99,10 @@ def instrument(name, data, probe):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--baseline', action='store_true')
-    parser.add_argument('--control06', action='store_true', help='Compare against accepted Native 06')
+    group = parser.add_mutually_exclusive_group()
+    for version in ('06', '07'):
+        group.add_argument('--control' + version, dest='control', action='store_const', const=version)
+    parser.set_defaults(control='05')
     for key in ('rust-bin', 'llvm-bin', 'registry'):
         parser.add_argument('--' + key, required=True, type=Path)
     args = parser.parse_args()
@@ -109,7 +125,7 @@ def main():
     env = dict.fromkeys(b['ENV_NAMES'] + ['XDG_CONFIG_HOME', 'XDG_CACHE_HOME'], str(checked(private, 'dir')))
     env['PATH'] = str(checked(Path(sys.executable), 'file', ('E:', 'F:')).parent)
     probe = checked(src / 'probe06.rs', 'file').read_bytes()
-    root, expected = control(args.control06)
+    root, expected = control(args.control)
     if args.baseline:
         src = checked(target / root, 'dir')
         checked(src / 'src', 'dir')
@@ -117,7 +133,7 @@ def main():
     inputs = {}
     for name in names_for(src, checked):
         data = checked(src / name, 'file').read_bytes()
-        test = instrument(name, data, probe)
+        test = instrument(name, data, probe, args.control)
         dest = work / 'rust' / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         checked(dest.parent, 'dir')
@@ -129,7 +145,7 @@ def main():
         json.dump(inputs, out, indent=2)
     cmd = [sys.executable, '-B', '-I', '-S', '-X', 'utf8', str(work / 'rust/build.py'), '--mode', 'release']
     for key, path in vars(args).items():
-        if key in ('baseline', 'control06'):
+        if key in ('baseline', 'control'):
             continue
         cmd.extend(['--' + key.replace('_', '-'), str(checked(path, 'dir'))])
     subprocess.run(cmd, check=True, env=env, cwd=work, timeout=260)

@@ -14,6 +14,7 @@ import sys
 
 BASE = '40aabd50c63e:81025e5d14a252064d8cb0f88106c9b05b4ac916ef44bbee4a83887fff286a83'
 BASE06 = '2d54a4b89e6e:2445f316c8c72bf4af10e8aedd0545624ebdc0efec4f0724358298f5489f0be4'
+BASE07 = '19dc9cebac28:8891babcec471a0eee41f1781a81fc16fa45d3df45a6a80d403e4f2294b40261'
 
 
 def executable(target, spec, probe):
@@ -26,7 +27,25 @@ def executable(target, spec, probe):
     return target / ('rust-' + fields[-2]) / ('checks-' + fields[-1] + '.exe'), fields[-1]
 
 
-def decode(log, kind):
+def trace07(route, case, late_text):
+    # Derive the contract from the planned scene, never from observed markers.
+    if route not in ('glass', 'gdi') or case not in ('wide', 'min'):
+        raise ValueError('Missing trace scenario')
+    tags = 'start registered window controls ready dib'.split()
+    if route == 'gdi':
+        tags.append('background')
+    else:
+        text = ['write', 'format', 'glyphs']
+        panels = ['before_target', 'target', 'bound', 'bound', 'background']
+        tags.append('d2d')
+        # Only offline replay of the discarded Draw experiment uses late_text.
+        tags.extend(panels + text if late_text else text + panels)
+        tags.extend(['before_target', 'target'])
+        tags.extend(['bound'] * (6 if case == 'wide' else 4))
+    return tags + ['children', 'copy', 'captured', 'closed']
+
+
+def decode(log, kind, *, control=None, route=None, case=None, late_text=False):
     if kind in ('warm', 'move'):
         extra = {}
         if kind == 'move':
@@ -34,6 +53,7 @@ def decode(log, kind):
             if not re.fullmatch(r'\[\d+(?:, \d+){99}\]\n', line):
                 raise ValueError('Missing inclusive timing')
             inclusive = json.loads(line)
+            extra['first_focus_to_frame_ms'] = inclusive[0]/1e6
             extra['focus_to_frame_ms'] = median(inclusive[4:])/1e6
         m = re.fullmatch(r'times (\d+) (\d+) (\[\d+(?:, \d+)*\]) (\d+) (\d+) (\d+) (\d+)\n', log)
         if not m:
@@ -56,9 +76,17 @@ def decode(log, kind):
             if tag != 'point':
                 raise ValueError(line)
             points.append([name, int(ns), int(private), int(ws)])
-        required = ['start', 'ready', 'dib', 'background', 'children', 'copy', 'captured', 'closed']
-        if [x[0] for x in points if x[0] in required] != required:
-            raise ValueError('Incomplete trace')
+        if control == '07':
+            if [x[0] for x in points] != trace07(route, case, late_text):
+                raise ValueError('Incomplete or out-of-order 07 trace')
+            if points[0][1] != 0 or any(a[1] > b[1] for a, b in zip(points, points[1:])):
+                raise ValueError('Invalid trace timeline')
+        elif control in ('05', '06'):
+            required = ['start', 'ready', 'dib', 'background', 'children', 'copy', 'captured', 'closed']
+            if [x[0] for x in points if x[0] in required] != required:
+                raise ValueError('Incomplete trace')
+        else:
+            raise ValueError('Missing trace control version')
         return {}, points
     if log:
         raise ValueError('Unexpected stderr')
@@ -79,7 +107,7 @@ def schedule(runner, mode, locate_role=None):
                 yield dict(row, route=route, kind=mode)
 
 
-def run(b, r, api, dest, mode, paths, inputs, locate_role=None):
+def run(b, r, api, dest, mode, paths, inputs, locate_role, control):
     checked, require = b['checked'], b['require']
     work = dest / 'work'
     work.mkdir()
@@ -90,7 +118,7 @@ def run(b, r, api, dest, mode, paths, inputs, locate_role=None):
     for i, row in enumerate(plan, 1):
         prefix = '--' + row['kind'] + '-' if row['kind'] in ('trace', 'move') else '--'
         row.update(seq=i, flag=prefix + row['route'] + '-' + row['case'])
-    r['write_json'](dest / 'plan.json', dict(inputs=inputs, mode=mode, plan=plan,
+    r['write_json'](dest / 'plan.json', dict(inputs=inputs, mode=mode, plan=plan, control=control,
                                            os=list(sys.getwindowsversion()), python=sys.version))
     witnesses, rows = {}, []
     with (dest / 'raw.jsonl').open('x', encoding='utf8') as f:
@@ -124,7 +152,8 @@ def run(b, r, api, dest, mode, paths, inputs, locate_role=None):
                         witnesses[case, route, 'move'] = other
                         r['png'](dest / f'{route}-{case}-202.png', other, w, h)
                     require(other == witnesses[case, route, 'move'], 'Different pixels after changing focus')
-                metrics, row['diagnostics'] = decode(err.read_text(encoding='utf8'), kind)
+                metrics, row['diagnostics'] = decode(err.read_text(encoding='utf8'), kind,
+                                                     control=control, route=route, case=case)
                 if kind == 'cold':
                     measured = r['metrics'](row)
                     metrics = {k: measured[k] for k in b['CORE_METRICS']}
@@ -161,13 +190,13 @@ def run(b, r, api, dest, mode, paths, inputs, locate_role=None):
     r['write_json'](dest / 'summary.json', summary)
 
 
-def verify_probe(b, src, path, digest, role, use06=False):
+def verify_probe(b, src, path, digest, role, version='05'):
     # Bind the ordinary local build receipt to its EXE, original sources and
     # regenerated diagnostic copy. Not a signature against a malicious builder.
     checked, require = b['checked'], b['require']
     root = checked(path.parents[2], 'dir')
     recipe = runpy.run_path(str(src / 'profile06.py'))
-    original_dir, expected = recipe['control'](use06)
+    original_dir, expected = recipe['control'](version)
     origin = src.parent / 'target' / original_dir if role == 'A' else src
     record = json.loads(checked(root / 'build.json', 'file').read_bytes())
     require(record.get('role') == role, f'Wrong probe role: expected {role}')
@@ -179,7 +208,7 @@ def verify_probe(b, src, path, digest, role, use06=False):
     for name in names:
         original = checked(origin / name, 'file').read_bytes()
         copy = checked(root / 'rust' / name, 'file').read_bytes()
-        require(copy == recipe['instrument'](name, original, probe) and
+        require(copy == recipe['instrument'](name, original, probe, version) and
                 actual[name] == [hashlib.sha256(v).hexdigest() for v in (original, copy)],
                 f'Probe input mismatch: {role}/{name}')
     source = recipe['source_digest'](actual)
@@ -191,13 +220,16 @@ def verify_probe(b, src, path, digest, role, use06=False):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument('--control06', action='store_true', help='Compare against accepted Native 06')
+    group = p.add_mutually_exclusive_group()
+    for version in ('06', '07'):
+        group.add_argument('--control' + version, dest='control', action='store_const', const=version)
+    p.set_defaults(control='05')
     p.add_argument('--role', choices=['A','B'], help='Required for locate: A control, B candidate')
     p.add_argument('mode', choices=['locate', 'cold', 'warm', 'move'])
     p.add_argument('a', help='[probe:]cache:sha256')
     p.add_argument('b', nargs='?')
     args = p.parse_args()
-    base = BASE06 if args.control06 else BASE
+    base = {'05': BASE, '06': BASE06, '07': BASE07}[args.control]
     src = Path(__file__).absolute().parent
     target = src.parent / 'target'
     if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode and sys.flags.utf8_mode
@@ -229,7 +261,7 @@ def main():
             r['console_pe'](stream, path)
         inputs = {k: r['fingerprint'](*args_) for k, args_ in files.items()}
         for key in probes:
-            inputs['probe_' + key] = verify_probe(b, src, paths[key], inputs[key]['sha256'], key, args.control06)
+            inputs['probe_' + key] = verify_probe(b, src, paths[key], inputs[key]['sha256'], key, args.control)
         if args.b:
             require(inputs['A']['sha256'] != inputs['B']['sha256'], 'Expected distinct hosts')
             if args.mode == 'cold':
@@ -237,10 +269,10 @@ def main():
         dest = target / ('bench06-' + secrets.token_hex(6))
         dest.mkdir()
         print(checked(dest, 'dir'), flush=True)
-        run(b, r, api, dest, args.mode, paths, inputs, args.role)
+        run(b, r, api, dest, args.mode, paths, inputs, args.role, args.control)
         require(all(inputs[k] == r['fingerprint'](*v) for k, v in files.items()), 'Input drift')
         for key in probes:
-            require(inputs['probe_' + key] == verify_probe(b, src, paths[key], inputs[key]['sha256'], key, args.control06),
+            require(inputs['probe_' + key] == verify_probe(b, src, paths[key], inputs[key]['sha256'], key, args.control),
                     'Probe changed during measurement')
 
 

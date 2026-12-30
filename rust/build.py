@@ -45,6 +45,7 @@ win::raster::cached_button_complex_clip_and_moved_origin
 win::raster::glass_background_matches_full_target
 win::raster::glass_background_old_plan_and_failed_fill
 win::raster::gdi_frame_clip_requires_success
+win::raster::gdi_static_failure_requires_clean_frame
 win::raster::glass_second_panel_failure_retries
 win::steps::tests::selected_tile_name
 win::steps::tests::return_to_launch_control

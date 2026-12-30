@@ -140,6 +140,7 @@ pub(super) fn capture(app: &Host, role: Role) -> Vec<u8> {
 }
 fn try_capture(app: &Host, role: Role) -> Option<Vec<u8>> {
     app.desk.painted.set(0);
+    app.desk.static_failed.set(false);
     let root = app.root(role);
     assert!(app.hidden() && alive(root) && !unsafe { IsWindowVisible(root) }.as_bool());
     let r = client(root);
@@ -177,7 +178,7 @@ fn try_capture(app: &Host, role: Role) -> Option<Vec<u8>> {
             IntersectClipRect(dc, 0, 0, b.right - b.left, b.bottom - b.top);
             let complete = render_child(root, c, dc);
             assert!(RestoreDC(dc, saved).as_bool());
-            if !complete {
+            if !complete || app.desk.static_failed.get() {
                 return None;
             }
         }
@@ -451,6 +452,57 @@ fn glass_background_old_plan_and_failed_fill() {
         app.shutdown();
     }
 }
+#[test]
+fn gdi_static_failure_requires_clean_frame() {
+    paint::TEST_HC.set(Some(false));
+    for fallback in [false, true] {
+        for failures in [1, 2] {
+            let settings = crate::model::Settings {
+                captions: true,
+                ..Default::default()
+            };
+            let app = Host::new(true, settings).unwrap();
+            assert!(app.activate(Role::Desk));
+            let root = app.root(Role::Desk);
+            let first = child(root, 201);
+            assert!(focus(first));
+            assert!(shown(child(root, 214)));
+            let draw = || capture(&app, Role::Desk);
+            let expected = draw();
+            if fallback {
+                app.desk.glass_requested.set(true);
+                app.desk.fail_draw.set(Some(201));
+            }
+            app.desk.refuse_caption.set(failures);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(draw));
+            assert_eq!(app.desk.glass_failed.get(), fallback);
+            assert_eq!(paint::REFUSE_FRAMES.get().1, 0);
+            if failures == 1 {
+                let actual = result.unwrap();
+                assert_eq!(actual.len(), expected.len());
+                let changed = actual.iter().zip(&expected).filter(|(a, b)| a != b).count();
+                assert_eq!(
+                    changed, 0,
+                    "bad caption after GDI fault: fallback={fallback}"
+                );
+            } else {
+                let Err(err) = result else {
+                    panic!("incomplete STATIC escaped capture");
+                };
+                let message = err
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| err.downcast_ref::<&str>().copied());
+                assert_eq!(message, Some("frame failed twice"));
+            }
+            assert_eq!(app.desk.refuse_caption.get(), 0);
+            assert_eq!(unsafe { GetFocus() }, first);
+            assert!(draw() == expected);
+            app.shutdown();
+        }
+    }
+}
+
 #[test]
 fn gdi_frame_clip_requires_success() {
     paint::TEST_HC.set(Some(false));

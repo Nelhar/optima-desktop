@@ -185,8 +185,12 @@ pub(super) struct Desk {
     pub(super) invalidated: Cell<u32>,
     #[cfg(any(test, feature = "hidden-checks"))]
     pub(super) painted: Cell<u32>,
+    #[cfg(any(test, feature = "hidden-checks"))]
+    pub(super) static_failed: Cell<bool>,
     #[cfg(test)]
     pub(super) fail_draw: Cell<Option<i32>>,
+    #[cfg(test)]
+    pub(super) refuse_caption: Cell<u8>,
     drag: Cell<Option<Drag>>,
     workspace: Workspace,
 }
@@ -202,8 +206,12 @@ impl Desk {
             invalidated: Cell::new(0),
             #[cfg(any(test, feature = "hidden-checks"))]
             painted: Cell::new(0),
+            #[cfg(any(test, feature = "hidden-checks"))]
+            static_failed: Cell::new(false),
             #[cfg(test)]
             fail_draw: Cell::new(None),
+            #[cfg(test)]
+            refuse_caption: Cell::new(0),
             root: Cell::default(),
             generation: Cell::default(),
             ready: Cell::default(),
@@ -1629,10 +1637,17 @@ impl Desk {
         )
     }
 
+    fn static_failure(&self) -> Option<LRESULT> {
+        // WM_PRINT does not forward errors from a nested WM_CTLCOLORSTATIC.
+        #[cfg(any(test, feature = "hidden-checks"))]
+        self.static_failed.set(true);
+        None
+    }
+
     fn static_color(&self, dc: HDC, c: HWND) -> Option<LRESULT> {
         let id = self.id_of(c)?;
         if dc.0.is_null() {
-            return None;
+            return self.static_failure();
         }
         let caption = matches!(id, FIRST_CAPTION | SECOND_CAPTION);
         if self.using_glass()
@@ -1671,27 +1686,34 @@ impl Desk {
         }
         if caption || (!self.view().1 && matches!(id, STATUS | WORKSPACE_LABEL | WINDOWS_LABEL)) {
             let origin = child_box(self.root.get(), c);
-            let r = client_rect(c)?;
+            let Some(r) = client_rect(c) else {
+                return self.static_failure();
+            };
             // SAFETY: the STATIC's borrowed DC is valid in WM_CTLCOLORSTATIC only.
             // Delegate the background using a clipped and rebased DC, then restore it.
             let saved = unsafe { SaveDC(dc) };
-            if saved != 0 {
-                unsafe {
-                    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
-                    let _ = OffsetViewportOrgEx(
+            if saved == 0 {
+                return self.static_failure();
+            }
+            let prepared = unsafe {
+                IntersectClipRect(dc, r.left, r.top, r.right, r.bottom).0 != 0
+                    && OffsetViewportOrgEx(
                         dc,
                         origin.left.saturating_neg(),
                         origin.top.saturating_neg(),
                         None,
-                    );
-                }
-                let ok = self.background(dc);
-                unsafe {
-                    let _ = RestoreDC(dc, saved);
-                }
-                if !ok {
-                    return None;
-                }
+                    )
+                    .as_bool()
+            };
+            // Only inject on a clean GDI pass, never on a mixed Glass pass.
+            #[cfg(test)]
+            if id == FIRST_CAPTION && self.painted.get() == 0 && self.refuse_caption.get() > 0 {
+                self.refuse_caption.set(self.refuse_caption.get() - 1);
+                paint::REFUSE_FRAMES.set((true, 1));
+            }
+            let ok = prepared && self.background(dc);
+            if !unsafe { RestoreDC(dc, saved) }.as_bool() || !ok {
+                return self.static_failure();
             }
             return Some(unsafe {
                 SetTextColor(
