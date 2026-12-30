@@ -13,11 +13,14 @@ mod steps;
 #[cfg(test)]
 mod workspace_tests;
 #[cfg(feature = "hidden-checks")]
-pub use raster::reference_frame;
+pub use raster::composition::probe;
+#[cfg(feature = "hidden-checks")]
+pub use raster::render_frame;
 #[cfg(feature = "hidden-checks")]
 pub use steps::serve;
 mod desk;
 mod docs;
+mod glass;
 mod host;
 mod layout;
 mod paint;

@@ -315,17 +315,6 @@ fn drag_and_reopen_no_capture_or_resource_growth() {
         assert!(!alive(h));
         assert_eq!(unsafe { GetCapture() }, HWND::default());
     };
-    let resources = || unsafe {
-        assert!(GdiFlush().as_bool());
-        let p = GetCurrentProcess();
-        let mut handles = 0;
-        GetProcessHandleCount(p, &mut handles).unwrap();
-        (
-            GetGuiResources(p, GR_GDIOBJECTS),
-            GetGuiResources(p, GR_USEROBJECTS),
-            handles,
-        )
-    };
     for _ in 0..4 {
         cycle();
     }
@@ -340,6 +329,19 @@ fn drag_and_reopen_no_capture_or_resource_growth() {
     assert_eq!(a.desk.saved(), Default::default());
     a.shutdown();
 }
+fn resources() -> (u32, u32, u32) {
+    unsafe {
+        assert!(GdiFlush().as_bool());
+        let p = GetCurrentProcess();
+        let mut handles = 0;
+        GetProcessHandleCount(p, &mut handles).unwrap();
+        (
+            GetGuiResources(p, GR_GDIOBJECTS),
+            GetGuiResources(p, GR_USEROBJECTS),
+            handles,
+        )
+    }
+}
 fn inside(r: RECT, b: RECT) -> bool {
     r.left >= b.left
         && r.top >= b.top
@@ -353,8 +355,21 @@ fn disjoint(a: RECT, b: RECT) -> bool {
 }
 #[test]
 fn real_hwnd_matrix_192_and_glyphs() {
+    matrix(
+        false,
+        &[(0, 0, 400, 320), (0, 0, 1366, 768), (-1250, 73, 840, 562)],
+    );
+}
+#[test]
+fn glass_matrix_and_resources() {
+    matrix(true, &[(0, 0, 400, 320), (0, 0, 900, 560)]);
+}
+fn matrix(glass: bool, sizes: &[(i32, i32, i32, i32)]) {
     paint::TEST_HC.set(Some(false));
-    let a = open_desk();
+    let a = start();
+    a.desk.glass_requested.set(glass);
+    click(a.root(Receipt), 113);
+    assert_eq!(a.active(), Some(Desk));
     let h = a.root(Desk);
     click(h, 203);
     click(h, 208);
@@ -367,7 +382,7 @@ fn real_hwnd_matrix_192_and_glyphs() {
     );
     let mut n = 0;
     for dpi in [96, 120, 144, 192] {
-        for (x, y, w, height) in [(0, 0, 400, 320), (0, 0, 1366, 768), (-1250, 73, 840, 562)] {
+        for &(x, y, w, height) in sizes {
             let (cx, cy) = (px(w, dpi), px(height, dpi));
             let goal = RECT {
                 left: x,
@@ -477,8 +492,12 @@ fn real_hwnd_matrix_192_and_glyphs() {
                         );
                         boxes.push(r);
                     }
-                    for id in [201, 202] {
-                        raster::check_labelled(h, id, dpi);
+                    if glass {
+                        verify_scene(&a, client, dpi, &[201, 202, 203, 204]);
+                    } else {
+                        for id in [201, 202] {
+                            raster::check_labelled(h, id, dpi);
+                        }
                     }
                     assert!((218..=223).all(|id| !shown(child(h, id))));
                     click(h, 209);
@@ -546,6 +565,9 @@ fn real_hwnd_matrix_192_and_glyphs() {
                         );
                         visible.push(bounds);
                     }
+                    if glass {
+                        verify_scene(&a, client, dpi, &[201, 202, 203, 204, 218, 219, 220, 221]);
+                    }
                     click(h, 204);
                     assert_eq!(a.desk.saved(), Default::default());
                     click(h, 203);
@@ -556,8 +578,107 @@ fn real_hwnd_matrix_192_and_glyphs() {
             }
         }
     }
-    assert_eq!(n, 192);
+    assert_eq!(n, if glass { 128 } else { 192 });
     press(&a, VK_ESCAPE);
     assert_eq!(a.desk.saved(), Default::default());
+    if glass {
+        let cycle = || {
+            let _ = raster::capture(&a, Desk);
+            raster::verify_backend(&a, true);
+        };
+        for _ in 0..4 {
+            cycle();
+        }
+        let base = resources();
+        assert!(base.0 > 0 && base.1 > 0 && base.2 > 0);
+        for _ in 0..32 {
+            cycle();
+        }
+        let end = resources();
+        assert!(
+            end.0 <= base.0 && end.1 <= base.1 && end.2 <= base.2,
+            "glass GDI/USER/handles grew {base:?} -> {end:?}"
+        );
+    }
     a.shutdown();
+}
+// Test the first pictogram, not a second rendering of the same ID. Exclude
+// the focus ring and the label below (stack) or to the right (inline).
+fn verify_glass_glyph(id: i32, dpi: u32, image: &[u8], width: usize) {
+    let scale = |dip| px(dip, dpi) as usize;
+    let height = image.len() / (width * 4);
+    let ink = |x: usize, y: usize| {
+        let green = image[(y * width + x) * 4 + 1];
+        if id < 203 { green > 150 } else { green < 130 }
+    };
+    let pad = scale(5);
+    let first = (pad..width - pad)
+        .find(|&x| (pad..height / 2).any(|y| ink(x, y)))
+        .unwrap_or_else(|| panic!("missing glass glyph {id} dpi={dpi}"));
+    let stacked = first + scale(12) >= width / 2;
+    let rows = pad..if stacked { height / 2 } else { height - pad };
+    let cols = first..(first + scale(18)).min(width - pad);
+    let occupied = |x| rows.clone().any(|y| ink(x, y));
+    let last = cols.clone().rfind(|&x| occupied(x)).unwrap();
+    let w = last - first + 1;
+    let seam = (first + 1..last).any(|x| !occupied(x));
+    let h = rows.filter(|&y| cols.clone().any(|x| ink(x, y))).count();
+    let shape = if matches!(id, 201 | 218) {
+        h > w && !seam
+    } else {
+        w > h && seam
+    };
+    assert!(
+        shape && w.min(h) >= scale(10),
+        "wrong glass glyph {id} dpi={dpi}: {w}x{h}, seam={seam}, stacked={stacked}"
+    );
+}
+fn verify_scene(a: &Host, client: RECT, dpi: u32, ids: &[i32]) {
+    let h = a.root(Desk);
+    let image = raster::capture(a, Desk);
+    raster::verify_backend(a, true);
+    for &id in ids {
+        let c = child(h, id);
+        assert!(shown(c));
+        let b = child_box(h, c);
+        assert!(inside(b, client));
+        let solo = raster::control_pixels(h, c);
+        let row = (b.right - b.left) as usize * 4;
+        if matches!(id, 201 | 202 | 218 | 219) {
+            verify_glass_glyph(id, dpi, &solo, row / 4);
+        }
+        if matches!(id, 220 | 221) {
+            // Inside the light face only: exclude border, focus and dot/dash.
+            let width = row / 4;
+            let height = solo.len() / row;
+            let ink = solo
+                .chunks_exact(row)
+                .skip(height / 5)
+                .take(height / 2)
+                .map(|line| {
+                    line.as_chunks::<4>().0[width / 8..width - width / 8]
+                        .iter()
+                        .filter(|p| p[1] < 140)
+                        .count()
+                })
+                .sum::<usize>();
+            assert!(ink > 20, "absent window caption {id}");
+        }
+        assert!(
+            solo.chunks_exact(row).enumerate().all(|(y, part)| {
+                let start = ((b.top as usize + y) * client.right as usize + b.left as usize) * 4;
+                part == &image[start..start + row]
+            }),
+            "misplaced glass control {id} {b:?}"
+        );
+        assert!(
+            solo.as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| if id < 205 { p[1] > 145 } else { p[1] < 140 })
+                .count()
+                > 20,
+            "blank glass control {id}"
+        );
+    }
 }

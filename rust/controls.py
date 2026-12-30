@@ -11,6 +11,41 @@ import sys
 
 
 CASES = {
+    'island192': ('win/glass.rs','matches!(id, 201 | 218),',
+                  'if dpi == 192.0 && id < 203 { id == 202 } else { matches!(id, 201 | 218) },','wrong glass glyph 201 dpi=192'),
+    'book120': ('win/glass.rs','matches!(id, 201 | 218),',
+                'matches!(id, 201 | 218) || (dpi == 120.0 && id == 202),','wrong glass glyph 202 dpi=120'),
+    'tile144': ('win/glass.rs','matches!(id, 201 | 218),',
+                'matches!(id, 201 | 218) && !(dpi == 144.0 && id == 218),','wrong glass glyph 218 dpi=144'),
+    'late-gdi': ('win/raster.rs','pixels = pixels.and_then(|_| try_capture(app, role));',
+                 'return try_capture(app, role).expect("fallback frame incomplete");','single GDI failure lost fallback frame'),
+    'child-refused': ('win/raster.rs','if !complete {','if false && !complete {','persistent child refusal produced frame'),
+    'window-caption': ('win/glass.rs','canvas.label(label, r, style.ink);',
+                       'if id != 221 { canvas.label(label, r, style.ink); }','absent window caption 221'),
+    'nested-paint': ('win/glass.rs','Cache::Busy => {','Cache::Busy => {return false;','busy renderer rejected nested paint'),
+    'return-source': ('win/desk.rs','if let Some((id, epoch)) = self.workspace.origin.get()',
+                      'if let Some((id, epoch)) = self.workspace.origin.get() && false','lost launch control 218'),
+    'selection-mark': ('win/workspace.rs','if selected && !paint::selection_mark(',
+                       'if false && selected && !paint::selection_mark(','selection indistinguishable from press'),
+    'unchecked-detach': ('win/composition.rs','detached?;', 'let _=detached;', 'unsafe GDI after cleanup failure'),
+    'glass-stale-label': ('win/desk.rs','for id in RECEIPT..=WINDOWS_LABEL {\n            let c = self.control(id);',
+                         'for id in RECEIPT..=WINDOWS_LABEL { if id == 211 { continue; } let c = self.control(id);','settings label not invalidated'),
+    'glass-esc': ('win/workspace.rs','!editing && !tiles[','!tiles[','settings cancelled selection'),
+    'glass-notch': ('win/glass.rs','BoxDip(r.0 + 6.0, y - 5.0, r.0 + 8.0, y + 5.0)',
+                    'BoxDip(r.0 + 4.0, y - 5.0, r.0 + 6.0, y + 5.0)','focus touches selection'),
+    'glass-gdi-cue': ('win/desk.rs','u8::from(minimized)','0','missing GDI minimized cue'),
+    'glass-fill': ('win/raster.rs','if role == Role::Desk && painted.0 == -1 {','if false {','GDI failure accepted as frame'),
+    'glass-swap': ('win/glass.rs','matches!(id, 201 | 218),',
+                   'matches!(id, 202 | 219),','wrong glass glyph'),
+    'glass-caption': ('win/glass.rs','canvas.label(label, r, style.ink);',
+                      'if id != 219 { canvas.label(label, r, style.ink); }','missing glass caption 219'),
+    'glass-disabled': ('win/desk.rs','if !self.using_glass() {','if true {','incomplete render backend'),
+    'glass-press': ('win/raster.rs','draw.itemState.0 |= windows::Win32::UI::Controls::ODS_SELECTED.0;',
+                    'draw.itemState.0 |= 0;', 'press missing'),
+    'glass-no-recovery': ('win/raster.rs','if active && app.desk.glass_failed.get() {',
+                          'if active && false {','incomplete render backend'),
+    'glass-unmarked': ('win/desk.rs','self.workspace.selected.get() == Some(id),',
+                       'false,','selection missing'),
     'stale-consent': ('win/docs.rs', 'super::renew_button(self.root.get(), ALLOW, subclass_button)',
                       'Some(self.control(ALLOW))', 'stale permission read new request'),
     'stale-enter': ('win/workspace.rs', 'super::super::renew_button(token.0, id, subclass).is_some()',
@@ -29,17 +64,17 @@ CASES = {
     'posted-click': ('win/host.rs','if msg.message == BM_CLICK\n            && let Some(desk)',
                      'if false && msg.message == BM_CLICK && let Some(desk)','queued panel click reached successor'),
     'no-warning': ('win/raster.rs','render_child(root, c, dc);',
-                   'if role != Role::Receipt || GetDlgCtrlID(c) != 109 { render_child(root, c, dc); }',
+                   'role == Role::Receipt && GetDlgCtrlID(c) == 109 || render_child(root, c, dc);',
                    'receipt ink mismatch: 109'),
     'focus-only': ('win/workspace.rs','self.select_tile(Some(peer));\n        }\n    }\n\n    pub(super) fn tile_menu',
                    '}\n    }\n\n    pub(super) fn tile_menu','arrow selection mismatch'),
     'late-launch': ('win/host.rs','let _ = unsafe { DestroyWindow(e.h) };', 'let _ = e.h;',
                     'late launch left a new window'),
     'blank-fields': ('win/raster.rs','render_child(root, c, dc);',
-                     'if role != Role::Receipt || !matches!(GetDlgCtrlID(c), 103|104) { render_child(root, c, dc); }',
+                     'role == Role::Receipt && matches!(GetDlgCtrlID(c), 103|104) || render_child(root, c, dc);',
                      'receipt ink mismatch: 103'),
     'blank-date': ('win/raster.rs','render_child(root, c, dc);',
-                   'if role != Role::Receipt || GetDlgCtrlID(c) != 104 { render_child(root, c, dc); }',
+                   'role == Role::Receipt && GetDlgCtrlID(c) == 104 || render_child(root, c, dc);',
                    'receipt ink mismatch: 104'),
     'refusal': ('win/host.rs','if self.hidden && self.deny_activation.get() {',
                 'if self.hidden && self.deny_activation.get() { w.minimized.set(false);', 'refused switch restored book'),
@@ -52,7 +87,7 @@ CASES = {
     'narrow-gap': ('win/layout.rs','px(26 + 44 * offset)', 'px(26 + 40 * offset)', 'narrow tile gap'),
     'static-hit': ('win/steps.rs','matches!(id, 211..=215 | 222 | 223)', 'matches!(id, 211..=215)',
                    'caption swallowed background click: 222'),
-    'tile-selection': ('win/workspace.rs', 'state |= ODS_SELECTED.0;', 'state |= 0;', 'tile state collapsed'),
+    'tile-selection': ('win/workspace.rs', 'let selected = self.workspace.selected.get() == Some(id);', 'let selected = false;', 'tile state collapsed'),
     'tile-identity': ('win/workspace.rs', 'let doc = RECEIPT + index as i32;',
                       'let doc = RECEIPT + (1-index) as i32;', 'no matching glyph on labelled 201'),
     'panel-in-editor': ('win/layout.rs', 'p.extra[2..].fill(RECT::default());', '',
@@ -107,7 +142,7 @@ def main():
     names = ['build.py', 'Cargo.toml', 'Cargo.lock', 'tests/contracts.rs']
     names.extend(f'tests/fixtures/{n}.bin' for n in ('a', 'b', 'future'))
     names.extend(f'src/{n}.rs' for n in ('lib', 'main', 'model', 'check_main'))
-    names.extend(f'src/win/{n}.rs' for n in 'mod checks parity profile_test raster desk docs host layout paint pair steps workspace workspace_tests'.split())
+    names.extend(f'src/win/{n}.rs' for n in 'mod checks composition parity profile_test raster desk docs glass host layout paint pair steps workspace workspace_tests'.split())
     original = {name: checked(src / name).read_bytes() for name in names}
     for name, data in original.items():
         path = copy / name
@@ -133,7 +168,7 @@ def main():
                 name = 'src/' + module
                 path = checked(copy / name)
                 content = original[name].decode().replace('\r\n', '\n')
-                expected_count = 7 if case == 'missing-parity' else 1
+                expected_count = 8 if case == 'missing-parity' else 1
                 if content.count(before) != expected_count:
                     sys.exit(f'{case}: ambiguous mutation')
                 path.write_bytes(content.replace(before, after).encode())

@@ -47,6 +47,7 @@ impl State {
             if app.hidden() {
                 if let Some(e) = app.entry(self.role) {
                     e.minimized.set(false);
+                    app.desk.update_task(app, self.role);
                 }
             } else {
                 let _ = unsafe { ShowWindow(self.h, SW_SHOWNOACTIVATE) };
@@ -67,6 +68,7 @@ impl State {
             // Never use SetWindowPlacement in the test host: it can show a window.
             if let Some(e) = app.entry(self.role) {
                 e.minimized.set(self.minimized);
+                app.desk.update_task(app, self.role);
             }
             return !unsafe { IsWindowVisible(self.h) }.as_bool()
                 && move_to(self.h, self.rect)

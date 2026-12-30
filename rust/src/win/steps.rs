@@ -16,8 +16,13 @@ impl Drop for Session {
     }
 }
 impl Session {
+    #[cfg(test)]
     fn start() -> Self {
+        Self::with_renderer(false)
+    }
+    fn with_renderer(glass: bool) -> Self {
         let app = Host::new(true, Default::default()).unwrap();
+        app.desk.glass_requested.set(glass);
         let id = format!(
             "{:x}-{:x}",
             std::process::id(),
@@ -177,13 +182,16 @@ impl Session {
     }
 }
 #[cfg(feature = "hidden-checks")]
-pub fn serve() -> io::Result<()> {
-    let mut session = Session::start();
+pub fn serve(glass: bool) -> io::Result<()> {
+    let mut session = Session::with_renderer(glass);
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     loop {
         let (role, _, r) = session.root();
         let image = raster::capture(&session.app, role);
+        if role == Role::Desk {
+            raster::verify_backend(&session.app, glass);
+        }
         assert_eq!(image.len(), (r.right * r.bottom * 4) as usize);
         writeln!(
             output,
@@ -226,6 +234,200 @@ mod tests {
                 (b.top + b.bottom) / 2
             ),
         );
+    }
+    #[test]
+    fn return_to_launch_control() {
+        for glass in [false, true] {
+            let mut s = Session::with_renderer(glass);
+            let h = s.app.root(Desk);
+            at(&mut s, 218);
+            act(&mut s, "key enter");
+            for id in [218, 220, 201] {
+                if id != 218 {
+                    at(&mut s, id);
+                }
+                assert_eq!(s.app.active(), Some(Receipt));
+                at(&mut s, 113);
+                assert_eq!(
+                    unsafe { GetFocus() },
+                    child(h, id),
+                    "lost launch control {id}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn selected_tile_name() {
+        let mut s = Session::start();
+        let h = s.app.root(Desk);
+        at(&mut s, 218);
+        assert_eq!(get_text(child(h, 218)), "Квитанция — выбрано");
+        at(&mut s, 219);
+        assert_eq!(get_text(child(h, 218)), "Квитанция");
+        assert_eq!(get_text(child(h, 219)), "Книга — выбрано");
+        act(&mut s, "click 450 250");
+        assert_eq!(get_text(child(h, 219)), "Книга");
+    }
+    #[test]
+    fn glass_refresh_includes_settings() {
+        let mut s = Session::with_renderer(true);
+        let h = s.app.root(Desk);
+        at(&mut s, 203);
+        raster::capture(&s.app, Desk);
+        let label = child(h, 211);
+        assert!(shown(label));
+        s.app.desk.invalidated.set(0);
+        s.app.desk.fail_draw.set(Some(201));
+        raster::control_pixels(h, child(h, 201));
+        assert!(s.app.desk.glass_failed.get());
+        let accepted = s.app.desk.invalidated.get();
+        assert_ne!(accepted & (1 << 11), 0, "settings label not invalidated");
+        for id in 201..=223 {
+            assert_ne!(
+                accepted & (1 << (id - 200)),
+                0,
+                "missing invalidation for {id}"
+            );
+        }
+    }
+    #[test]
+    fn glass_selection_survives_cancel() {
+        for glass in [true, false] {
+            let mut s = Session::with_renderer(glass);
+            let h = s.app.root(Desk);
+            let tile = child(h, 218);
+            at(&mut s, 218);
+            assert!(focus(child(h, 203)));
+            let selected = raster::control_pixels(h, tile);
+            at(&mut s, 203);
+            act(&mut s, "key esc");
+            assert_eq!(unsafe { GetFocus() }, child(h, 203));
+            assert!(
+                selected == raster::control_pixels(h, tile),
+                "settings cancelled selection"
+            );
+        }
+    }
+    #[test]
+    fn glass_task_fallback() {
+        let s = Session::with_renderer(true);
+        let h = s.app.root(Desk);
+        let task = child(h, 221);
+        s.app.desk.fail_draw.set(Some(221));
+        let open = raster::control_pixels(h, task);
+        assert!(s.app.desk.glass_failed.get());
+        s.app.entry(Book).unwrap().minimized.set(true);
+        s.app.desk.sync_windows(&s.app);
+        assert!(
+            open != raster::control_pixels(h, task),
+            "missing GDI minimized cue"
+        );
+        assert_eq!(get_text(task), "Книга — свёрнута");
+        assert!(s.app.activate(Book));
+        assert_eq!(get_text(task), "Книга");
+        assert!(open == raster::control_pixels(h, task));
+    }
+    #[test]
+    fn glass_refusal_preserves_context() {
+        use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL, EM_UNDO};
+        for id in [200, 201, 218, 221] {
+            let mut s = Session::with_renderer(true);
+            let h = s.app.root(Desk);
+            let book = s.app.root(Book);
+            let edit = child(book, 105);
+            let before = get_text(edit);
+            checks::send(edit, EM_SETSEL, 0, 0);
+            checks::send(edit, EM_REPLACESEL, 1, w!("контроль ").as_ptr() as isize);
+            at(&mut s, 218);
+            let focused = unsafe { GetFocus() };
+            assert_eq!(focused, child(h, 218));
+            let original = raster::capture(&s.app, Desk);
+            raster::verify_backend(&s.app, true);
+            s.app.desk.fail_draw.set(Some(id));
+            let fallback = raster::capture(&s.app, Desk);
+            assert!(s.app.desk.glass_failed.get(), "missing breaker at {id}");
+            raster::verify_backend(&s.app, false);
+            assert!(fallback != original);
+            s.app.desk.fail_draw.set(None);
+            assert!(
+                fallback == raster::capture(&s.app, Desk),
+                "mixed fallback frame"
+            );
+            assert_eq!(unsafe { GetFocus() }, focused);
+            assert_eq!(s.app.root(Desk), h);
+            act(&mut s, "key enter");
+            assert_eq!(s.app.active(), Some(Receipt));
+            at(&mut s, 113);
+            at(&mut s, 221);
+            assert_eq!(s.app.active(), Some(Book));
+            assert_eq!(child(s.app.root(Book), 105), edit);
+            assert_eq!(get_text(edit), format!("контроль {before}"));
+            assert_ne!(checks::send(edit, EM_UNDO, 0, 0), 0);
+            assert_eq!(get_text(edit), before);
+        }
+    }
+    #[test]
+    fn glass_states_and_system_contrast() {
+        let mut s = Session::with_renderer(true);
+        let h = s.app.root(Desk);
+        let tile = child(h, 218);
+        let pixels = || raster::control_pixels(h, tile);
+        let normal = pixels();
+        let count =
+            |p: &[u8], ink: [u8; 4]| p.as_chunks::<4>().0.iter().filter(|v| **v == ink).count();
+        assert!(count(&normal, [255, 255, 255, 0]) > 500, "tile not light");
+        checks::send(tile, WM_MOUSEMOVE, 0, 0x50005);
+        assert!(
+            count(&pixels(), [0xf1, 0xeb, 0xe3, 0]) > 500,
+            "hover missing"
+        );
+        checks::send(tile, windows::Win32::UI::Controls::WM_MOUSELEAVE, 0, 0);
+        checks::send(tile, BM_SETSTATE, 1, 0);
+        assert!(
+            count(&pixels(), [0xd6, 0xdc, 0xbd, 0]) > 500,
+            "press missing"
+        );
+        checks::send(tile, BM_SETSTATE, 0, 0);
+        assert!(normal == pixels());
+        at(&mut s, 218);
+        let both = pixels();
+        assert!(
+            count(&both, [0xe9, 0xed, 0xd8, 0]) > 500,
+            "selection missing"
+        );
+        assert!(count(&both, [0x5e, 0x67, 0, 0]) > 60, "light focus missing");
+        let mid = &both[32 * 136 * 4..];
+        assert_eq!(
+            &mid[4 * 4..5 * 4],
+            &[0xe9, 0xed, 0xd8, 0],
+            "focus touches selection"
+        );
+        assert_eq!(
+            &mid[6 * 4..7 * 4],
+            &[0x5e, 0x67, 0, 0],
+            "selection notch missing"
+        );
+        assert!(focus(child(h, 201)));
+        let selected = pixels();
+        assert!(selected != both && selected != normal);
+        let button = child(h, 221);
+        let open = raster::control_pixels(h, button);
+        s.app.entry(Book).unwrap().minimized.set(true);
+        assert!(
+            open != raster::control_pixels(h, button),
+            "minimized cue lost"
+        );
+        paint::TEST_HC.set(Some(true));
+        let hc = raster::capture(&s.app, Desk);
+        raster::verify_backend(&s.app, false);
+        assert!(!s.app.desk.glass_failed.get());
+        paint::TEST_HC.set(Some(false));
+        assert!(raster::capture(&s.app, Desk) != hc);
+        raster::verify_backend(&s.app, true);
+        at(&mut s, 221);
+        assert_eq!(s.app.active(), Some(Book));
+        assert!(!s.app.minimized(&s.app.entry(Book).unwrap()));
+        paint::TEST_HC.set(None);
     }
     #[test]
     fn step_session_rejects_replay_and_foreign_input() {
@@ -276,6 +478,9 @@ mod tests {
             }
             let pixels = || raster::control_pixels(h, tile);
             let initial = pixels();
+            checks::send(tile, BM_SETSTATE, 1, 0);
+            let down = pixels();
+            checks::send(tile, BM_SETSTATE, 0, 0);
             assert!(focus(tile));
             let focused = pixels();
             at(&mut s, 218);
@@ -283,6 +488,7 @@ mod tests {
             let both = pixels();
             assert!(focus(island));
             let selected = pixels();
+            assert!(selected != down, "selection indistinguishable from press");
             let states = [initial, focused, both, selected];
             for (i, p) in states.iter().enumerate() {
                 assert!(

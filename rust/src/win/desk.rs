@@ -11,8 +11,8 @@ use windows::{
             BeginPaint, COLOR_WINDOW, COLOR_WINDOWTEXT, ClientToScreen, DEFAULT_GUI_FONT,
             DeleteObject, EndPaint, GetStockObject, GetSysColor, GetSysColorBrush, HDC, HFONT,
             HGDIOBJ, IntersectClipRect, InvalidateRect, NULL_BRUSH, OPAQUE, OffsetViewportOrgEx,
-            PAINTSTRUCT, RestoreDC, SaveDC, ScreenToClient, SetBkColor, SetBkMode, SetTextColor,
-            TRANSPARENT,
+            PAINTSTRUCT, RectVisible, RestoreDC, SaveDC, ScreenToClient, SetBkColor, SetBkMode,
+            SetTextColor, TRANSPARENT,
         },
         UI::{
             Controls::{
@@ -176,14 +176,34 @@ pub(super) struct Desk {
     context_key: Cell<bool>,
     open_lists: Cell<u8>,
     cancelled_lists: Cell<u8>,
-    hot: Cell<[bool; 4]>,
+    hot: Cell<[bool; 21]>,
+    pub(super) glass_requested: Cell<bool>,
+    pub(super) graphics: super::glass::Resources,
+    pub(super) glass_failed: Cell<bool>,
+    paint_retry: Cell<bool>,
+    #[cfg(test)]
+    pub(super) invalidated: Cell<u32>,
+    #[cfg(any(test, feature = "hidden-checks"))]
+    pub(super) painted: Cell<u32>,
+    #[cfg(test)]
+    pub(super) fail_draw: Cell<Option<i32>>,
     drag: Cell<Option<Drag>>,
     workspace: Workspace,
 }
 
 impl Desk {
-    pub(super) fn new(initial: Settings) -> Self {
+    pub(super) fn new(initial: Settings, glass: bool) -> Self {
         Self {
+            glass_requested: Cell::new(glass),
+            graphics: Default::default(),
+            glass_failed: Cell::new(false),
+            paint_retry: Cell::new(false),
+            #[cfg(test)]
+            invalidated: Cell::new(0),
+            #[cfg(any(test, feature = "hidden-checks"))]
+            painted: Cell::new(0),
+            #[cfg(test)]
+            fail_draw: Cell::new(None),
             root: Cell::default(),
             generation: Cell::default(),
             ready: Cell::default(),
@@ -259,7 +279,15 @@ impl Desk {
             let id = self.last_setting.get();
             self.control(if self.available(id) { id } else { SYSTEM_EDGE })
         } else {
-            self.control(if from == Role::Book { BOOK } else { RECEIPT })
+            let index = usize::from(from == Role::Book);
+            if let Some((id, epoch)) = self.workspace.origin.get()
+                && (tile_index(id).or_else(|| window_index(id)) == Some(index))
+                && self.workspace.epochs.get()[index] == Some(epoch)
+                && self.available(id)
+            {
+                return self.control(id);
+            }
+            self.control(RECEIPT + index as i32)
         }
     }
 
@@ -307,7 +335,7 @@ impl Desk {
                 return false;
             }
         }
-        if !self.build_workspace(root, drawn, button, check) {
+        if !self.build_workspace(root, drawn, drawn, check) {
             return false;
         }
         for id in [SYSTEM_EDGE, ISLAND_EDGE] {
@@ -666,22 +694,51 @@ impl Desk {
         }
     }
 
+    pub(super) fn update_task(&self, host: &Host, role: Role) {
+        if !self.ready.get() || role == Role::Desk {
+            return;
+        }
+        let Some(entry) = host.entry(role).filter(|e| host.live(e)) else {
+            return;
+        };
+        let (id, name) = if role == Role::Book {
+            (WINDOW_BOOK, "Книга")
+        } else {
+            (WINDOW_RECEIPT, "Квитанция")
+        };
+        let task = self.control(id);
+        let title = if host.minimized(&entry) {
+            format!("{name} — свёрнута")
+        } else {
+            name.to_owned()
+        };
+        if alive(task) && get_text(task) != title && self.control(id) == task && host.live(&entry) {
+            set_text(task, &title);
+            if self.control(id) == task {
+                invalidate(task);
+            }
+        }
+    }
+
     fn refresh(&self) {
         invalidate(self.root.get());
-        for id in [
-            RECEIPT,
-            BOOK,
-            SETTINGS,
-            UNDO,
-            FIRST_CAPTION,
-            SECOND_CAPTION,
-            STATUS,
-            TILE_RECEIPT,
-            TILE_BOOK,
-            WORKSPACE_LABEL,
-            WINDOWS_LABEL,
-        ] {
-            invalidate(self.control(id));
+        // WS_CLIPCHILDREN: labels, checkboxes and selectors need their own
+        // invalidations when the background or the system palette changes.
+        for id in RECEIPT..=WINDOWS_LABEL {
+            let c = self.control(id);
+            if alive(c) {
+                // Invalidate only our own control. Hidden HWNDs can accept
+                // this request without retaining a nonempty update region.
+                let accepted = unsafe { InvalidateRect(Some(c), None, false) }.as_bool();
+                if !accepted {
+                    invalidate(c);
+                }
+                #[cfg(test)]
+                if accepted {
+                    self.invalidated
+                        .set(self.invalidated.get() | (1 << (id - 200)));
+                }
+            }
         }
     }
 
@@ -747,7 +804,7 @@ impl Desk {
         let token = self.token();
         match id {
             RECEIPT | BOOK if self.drag.get().is_none() => {
-                self.open_document(host, (id - RECEIPT) as usize);
+                self.open_document(host, (id - RECEIPT) as usize, id);
             }
             SETTINGS => {
                 let started = self.preferences.borrow_mut().begin();
@@ -804,7 +861,7 @@ impl Desk {
         }
     }
 
-    fn open_document(&self, host: &Host, index: usize) {
+    fn open_document(&self, host: &Host, index: usize, source: i32) {
         let token = self.token();
         let role = if index == 0 {
             Role::Receipt
@@ -812,6 +869,11 @@ impl Desk {
             Role::Book
         };
         let opened = host.activate(role);
+        if opened && self.ready_for(token) {
+            self.workspace
+                .origin
+                .set(host.entry(role).map(|w| (source, w.epoch)));
+        }
         if self.ready_for(token) && self.layout_ok.get() {
             self.status(if opened {
                 if self.view().1 { PREVIEW } else { "" }
@@ -1417,13 +1479,46 @@ impl Desk {
         }
     }
 
-    fn background(&self, dc: HDC) {
+    pub(super) fn reject_glass(&self) {
+        if !self.glass_failed.replace(true) {
+            self.refresh();
+        }
+    }
+
+    fn using_glass(&self) -> bool {
+        self.glass_requested.get() && !self.glass_failed.get() && !paint::high_contrast()
+    }
+
+    // Fail closed once per host. Never recreate the desk, the controls or a
+    // document on a paint failure. Repaint the entire scene, not just this item.
+    fn try_glass(&self, _id: i32, draw: impl FnOnce() -> bool) -> bool {
+        if !self.using_glass() {
+            return false;
+        }
+        #[cfg(test)]
+        let refuse = self.fail_draw.get() == Some(_id);
+        #[cfg(not(test))]
+        let refuse = false;
+        if refuse || !draw() || self.glass_failed.get() {
+            self.reject_glass();
+            return false;
+        }
+        #[cfg(any(test, feature = "hidden-checks"))]
+        self.painted.set(self.painted.get() | (1 << (_id - 200)));
+        true
+    }
+
+    fn background(&self, dc: HDC) -> bool {
         if dc.0.is_null() {
-            return;
+            return false;
         }
         let Some(client) = client_rect(self.root.get()) else {
-            return;
+            return false;
         };
+        // A valid but empty update region is not a failed renderer.
+        if !unsafe { RectVisible(dc, &client) }.as_bool() {
+            return true;
+        }
         let arrangement = self.plan.borrow().clone();
         let dpi = self.dpi.get();
         let marker = match self.drag.get() {
@@ -1434,21 +1529,34 @@ impl Desk {
             }) => edge_marker(self.docking_area(panel, client), edge, px(3, dpi)),
             _ => None,
         };
-        paint::background(dc, client, &arrangement, dpi, self.view().1, marker);
+        let editing = self.view().1;
+        if !self.try_glass(200, || {
+            super::glass::background(
+                &self.graphics,
+                dc,
+                client,
+                &arrangement,
+                dpi,
+                editing,
+                marker,
+            )
+        }) {
+            return paint::background(dc, client, &arrangement, dpi, editing, marker);
+        }
+        true
     }
 
-    fn draw_button(&self, item: DRAWITEMSTRUCT) -> bool {
+    fn draw_button(&self, host: &Host, item: DRAWITEMSTRUCT) -> bool {
         let id = item.CtlID as i32;
         if item.CtlType != ODT_BUTTON
-            || (!(RECEIPT..=UNDO).contains(&id) && tile_index(id).is_none())
+            || !matches!(id,RECEIPT..=UNDO | TILE_RECEIPT..=WINDOW_BOOK)
             || item.hDC.0.is_null()
             || !alive(item.hwndItem)
             || item.hwndItem != self.control(id)
         {
             return false;
         }
-        if let Some(index) = tile_index(id) {
-            self.draw_tile(item, index);
+        if !unsafe { RectVisible(item.hDC, &item.rcItem) }.as_bool() {
             return true;
         }
         let mut state = item.itemState.0;
@@ -1466,20 +1574,59 @@ impl Desk {
             }
             _ => self.hot.get()[(id - RECEIPT) as usize],
         };
-        let text = get_text(item.hwndItem);
+        let mut text = get_text(item.hwndItem);
+        if tile_index(id).is_some()
+            && let Some(base) = text.strip_suffix(" — выбрано")
+        {
+            text.truncate(base.len());
+        }
+        if window_index(id).is_some()
+            && let Some(base) = text.strip_suffix(" — свёрнута")
+        {
+            text.truncate(base.len());
+        }
+        let doc = tile_index(id).map_or(id, |i| RECEIPT + i as i32);
+        let mode = glyph(self.view().0, doc);
+        let minimized = window_index(id).is_some_and(|index| {
+            host.entry([Role::Receipt, Role::Book][index])
+                .is_some_and(|e| host.minimized(&e))
+        });
+        if self.try_glass(id, || {
+            super::glass::button(
+                &self.graphics,
+                item.hDC,
+                item.rcItem,
+                self.dpi.get(),
+                id,
+                mode,
+                &text,
+                state,
+                hot,
+                self.workspace.selected.get() == Some(id),
+                minimized,
+            )
+        }) {
+            return true;
+        }
+        if let Some(index) = tile_index(id) {
+            return self.draw_tile(item, index, &text);
+        }
         let text_font = HFONT(send(item.hwndItem, WM_GETFONT, 0, 0).0 as *mut c_void);
         paint::button(
             item.hDC,
             item.rcItem,
             self.dpi.get(),
             id,
-            glyph(self.view().0, id),
+            if window_index(id).is_some() {
+                u8::from(minimized)
+            } else {
+                mode
+            },
             &text,
             text_font,
             state,
             hot,
-        );
-        true
+        )
     }
 
     fn static_color(&self, dc: HDC, c: HWND) -> Option<LRESULT> {
@@ -1488,6 +1635,40 @@ impl Desk {
             return None;
         }
         let caption = matches!(id, FIRST_CAPTION | SECOND_CAPTION);
+        if self.using_glass()
+            && (caption
+                || matches!(
+                    id,
+                    SYSTEM_LABEL
+                        | ISLAND_LABEL
+                        | STATUS
+                        | WORKSPACE_LABEL
+                        | WINDOWS_LABEL
+                        | SEPARATE
+                        | CAPTIONS
+                        | CHECK_RECEIPT
+                        | CHECK_BOOK
+                ))
+        {
+            use windows::Win32::Graphics::Gdi::{DC_BRUSH, SetDCBrushColor};
+            // COLORREF is BGR. Use a stock brush on this control's DC rather
+            // than allocating and rebinding the entire desk surface per label.
+            let paper = COLORREF(if caption { 0x3b2a17 } else { 0xf5f2ed });
+            let ink = COLORREF(if caption {
+                0xfaf8f4
+            } else if id == STATUS {
+                0x736251
+            } else {
+                0x342617
+            });
+            return Some(unsafe {
+                SetTextColor(dc, ink);
+                SetBkColor(dc, paper);
+                SetBkMode(dc, OPAQUE);
+                SetDCBrushColor(dc, paper);
+                LRESULT(GetStockObject(DC_BRUSH).0 as isize)
+            });
+        }
         if caption || (!self.view().1 && matches!(id, STATUS | WORKSPACE_LABEL | WINDOWS_LABEL)) {
             let origin = child_box(self.root.get(), c);
             let r = client_rect(c)?;
@@ -1504,9 +1685,12 @@ impl Desk {
                         None,
                     );
                 }
-                self.background(dc);
+                let ok = self.background(dc);
                 unsafe {
                     let _ = RestoreDC(dc, saved);
+                }
+                if !ok {
+                    return None;
                 }
             }
             return Some(unsafe {
@@ -1598,7 +1782,7 @@ impl Desk {
             WM_DRAWITEM if lp.0 != 0 => {
                 // SAFETY: a synchronous WM_DRAWITEM carries a live DRAWITEMSTRUCT.
                 let item = unsafe { (lp.0 as *const DRAWITEMSTRUCT).read_unaligned() };
-                return self.draw_button(item).then_some(LRESULT(1));
+                return Some(LRESULT(isize::from(self.draw_button(host, item))));
             }
             WM_CTLCOLORSTATIC => {
                 return self.static_color(HDC(wp.0 as *mut c_void), HWND(lp.0 as *mut c_void));
@@ -1612,12 +1796,21 @@ impl Desk {
                 let mut ps = PAINTSTRUCT::default();
                 // SAFETY: paired paint calls on the live receiving window; ps is local storage.
                 let dc = unsafe { BeginPaint(root, &mut ps) };
-                self.background(dc);
-                unsafe {
-                    let _ = EndPaint(root, &ps);
+                let ok = self.background(dc);
+                let ended = unsafe { EndPaint(root, &ps) }.as_bool();
+                if ok && ended {
+                    self.paint_retry.set(false);
+                } else if !self.paint_retry.replace(true) && self.root.get() == root {
+                    // Retry at most once on a fresh paint DC. Don't spin if
+                    // GDI itself is unavailable.
+                    self.refresh();
                 }
             }
-            WM_PRINTCLIENT => self.background(HDC(wp.0 as *mut c_void)),
+            WM_PRINTCLIENT => {
+                if !self.background(HDC(wp.0 as *mut c_void)) {
+                    return Some(LRESULT(-1));
+                }
+            }
             _ => return None,
         }
         Some(LRESULT(0))
@@ -1635,7 +1828,8 @@ impl Desk {
             return None;
         }
         let id = self.id_of(c)?;
-        let owner_drawn = (RECEIPT..=UNDO).contains(&id);
+        let owner_drawn =
+            (RECEIPT..=UNDO).contains(&id) || (TILE_RECEIPT..=WINDOW_BOOK).contains(&id);
         let tile = tile_index(id).is_some();
         if let Some(result) = self.panel_button_message(id, c, msg, wp, lp) {
             return Some(result);
@@ -1660,10 +1854,15 @@ impl Desk {
                             dwHoverTime: 0,
                         };
                         // SAFETY: registration copies this initialized tracking request for the live child.
-                        let _ = unsafe { TrackMouseEvent(&mut track) };
+                        if !host.hidden() {
+                            let _ = unsafe { TrackMouseEvent(&mut track) };
+                        }
                     }
                     invalidate(c);
                 }
+            }
+            WM_SHOWWINDOW if owner_drawn && wp.0 == 0 => {
+                self.set_hot(id, false);
             }
             WM_MOUSELEAVE if owner_drawn => {
                 self.set_hot(id, false);
@@ -1788,7 +1987,7 @@ impl Desk {
         self.context_key.set(false);
         self.open_lists.set(0);
         self.cancelled_lists.set(0);
-        self.hot.set([false; 4]);
+        self.hot.set([false; 21]);
         self.last_setting.set(SYSTEM_EDGE);
         self.placing.set(false);
         self.publishing.set(false);

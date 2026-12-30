@@ -23,8 +23,7 @@ const FOCUS: COLORREF = rgb(0x8c, 0xe5, 0xd2);
 const MUTED: COLORREF = rgb(0xa3, 0xb3, 0xbf);
 const DISABLED: COLORREF = rgb(0x1c, 0x2b, 0x38);
 
-// The HIGHCONTRASTW binding itself is gated by Win32_UI_Accessibility. Mirror
-// its documented SPI payload locally rather than enabling a new crate feature.
+// Local mirror of the documented HIGHCONTRASTW SPI payload.
 #[repr(C)]
 struct HighContrast {
     size: u32,
@@ -34,7 +33,7 @@ struct HighContrast {
 
 #[cfg(test)]
 thread_local! {pub(super) static TEST_HC:std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)};}
-fn high_contrast() -> bool {
+pub(super) fn high_contrast() -> bool {
     #[cfg(test)]
     if let Some(value) = TEST_HC.get() {
         return value;
@@ -56,7 +55,7 @@ fn high_contrast() -> bool {
             Default::default(),
         )
     };
-    result.is_ok() && hc.flags & ON != 0
+    result.is_err() || hc.flags & ON != 0
 }
 
 fn sys_color(index: SYS_COLOR_INDEX) -> COLORREF {
@@ -183,59 +182,74 @@ fn inset(r: RECT, x: i32, y: i32) -> RECT {
     }
 }
 
-fn fill_with(dc: HDC, r: RECT, brush: HBRUSH) {
+#[cfg(test)]
+thread_local! {pub(super) static REFUSE_FILL:std::cell::Cell<u8>=const{std::cell::Cell::new(0)};}
+#[cfg(test)]
+thread_local! {pub(super) static REFUSE_BUTTON:std::cell::Cell<u8>=const{std::cell::Cell::new(0)};}
+fn save_button(dc: HDC, id: i32) -> Option<SavedDc> {
+    #[cfg(test)]
+    if id == 201 && REFUSE_BUTTON.get() > 0 {
+        REFUSE_BUTTON.set(REFUSE_BUTTON.get() - 1);
+        return None;
+    }
+    let _ = id;
+    SavedDc::new(dc)
+}
+fn fill_with(dc: HDC, r: RECT, brush: HBRUSH) -> bool {
     if !drawable(r) || brush.is_invalid() {
-        return;
+        return false;
     }
     // SAFETY: the DC and brush are live; FillRect reads only a local RECT.
-    unsafe {
-        FillRect(dc, &raw const r, brush);
+    #[cfg(test)]
+    if REFUSE_FILL.get() > 0 {
+        REFUSE_FILL.set(REFUSE_FILL.get() - 1);
+        return false;
     }
+    unsafe { FillRect(dc, &raw const r, brush) != 0 }
 }
 
-fn fill(dc: HDC, r: RECT, color: COLORREF) {
+fn fill(dc: HDC, r: RECT, color: COLORREF) -> bool {
     if !drawable(r) {
-        return;
+        return true;
     }
     // SAFETY: pure color argument; own the returned brush without selecting it.
     let brush = unsafe { CreateSolidBrush(color) };
     let Some(_brush) = OwnedObject::new(brush) else {
-        return;
+        return false;
     };
-    fill_with(dc, r, brush);
+    fill_with(dc, r, brush)
 }
 
-fn round_fill(dc: HDC, r: RECT, radius: i32, color: COLORREF) {
+fn round_fill(dc: HDC, r: RECT, radius: i32, color: COLORREF) -> bool {
     if !drawable(r) {
-        return;
+        return false;
     }
     let d = (2 * radius).min(size_x(r)).min(size_y(r));
     if d <= 1 {
-        fill(dc, r, color);
-        return;
+        return fill(dc, r, color);
     }
     // SAFETY: representable coordinates and a positive diameter; the region and
     // brush are used only by FillRgn, never selected into the DC.
     let region = unsafe { CreateRoundRectRgn(r.left, r.top, r.right, r.bottom, d, d) };
     let Some(_region) = OwnedObject::new(region) else {
-        return;
+        return false;
     };
     let brush = unsafe { CreateSolidBrush(color) };
     let Some(_brush) = OwnedObject::new(brush) else {
-        return;
+        return false;
     };
-    let _ = unsafe { FillRgn(dc, region, brush) };
+    unsafe { FillRgn(dc, region, brush).as_bool() }
 }
 
-fn outline(dc: HDC, r: RECT, radius: i32, weight: i32, edge: COLORREF, face: COLORREF) {
+fn outline(dc: HDC, r: RECT, radius: i32, weight: i32, edge: COLORREF, face: COLORREF) -> bool {
     if !drawable(r) {
-        return;
+        return true;
     }
     if weight == 0 {
-        round_fill(dc, r, radius, face);
+        round_fill(dc, r, radius, face)
     } else {
-        round_fill(dc, r, radius, edge);
-        round_fill(dc, inset(r, weight, weight), radius - weight, face);
+        round_fill(dc, r, radius, edge)
+            && round_fill(dc, inset(r, weight, weight), radius - weight, face)
     }
 }
 
@@ -246,7 +260,7 @@ pub(super) fn background(
     dpi: u32,
     editing: bool,
     marker: Option<RECT>,
-) {
+) -> bool {
     let Plan {
         system,
         islands,
@@ -255,34 +269,38 @@ pub(super) fn background(
         grips,
         ..
     } = *plan;
-    let Some(scale) = Scale::new(dpi) else { return };
+    let Some(scale) = Scale::new(dpi) else {
+        return false;
+    };
     if !drawable(client) {
-        return;
+        return false;
     }
     let Some(saved) = SavedDc::new(dc) else {
-        return;
+        return false;
     };
     if !saved.clip(client) {
-        return;
+        return false;
     }
     let hc = high_contrast();
     // SAFETY: this is an OS-owned system brush, never deleted or selected here.
     let work_brush = unsafe { GetSysColorBrush(COLOR_WINDOW) };
-    fill_with(dc, client, work_brush);
     let strip = strip_for(hc);
-    fill(dc, system, strip);
-    fill(dc, islands, strip);
+    if !fill_with(dc, client, work_brush) || !fill(dc, system, strip) || !fill(dc, islands, strip) {
+        return false;
+    }
     if let Some(frame_dc) = SavedDc::new(dc)
         && frame_dc.clip(islands)
     {
         let edge = if hc { ink_for(hc) } else { SHINE };
         let face = panel_for(hc);
         for frame in frames {
-            outline(dc, frame, scale.px(10), scale.px(1), edge, face);
+            if !outline(dc, frame, scale.px(10), scale.px(1), edge, face) {
+                return false;
+            }
         }
     }
     if !editing {
-        return;
+        return true;
     }
     // A vertical band spans its entire remainder before it is cut. Comparing
     // extents also works if a small client has shortened a grip along its axis.
@@ -293,23 +311,25 @@ pub(super) fn background(
     // SAFETY: own an unselected solid brush shared by the grip borders, dots and marker.
     let brush = unsafe { CreateSolidBrush(ink_for(hc)) };
     let Some(_brush) = OwnedObject::new(brush) else {
-        return;
+        return false;
     };
     let minimum = scale.px(18);
     for (r, upright) in grips.into_iter().zip(upright) {
-        if drawable(r) && size_x(r) >= minimum && size_y(r) >= minimum {
-            paint_grip(dc, r, scale, upright, brush);
+        if drawable(r)
+            && size_x(r) >= minimum
+            && size_y(r) >= minimum
+            && !paint_grip(dc, r, scale, upright, brush)
+        {
+            return false;
         }
     }
-    if let Some(marker) = marker {
-        fill_with(dc, marker, brush);
-    }
+    marker.is_none_or(|r| fill_with(dc, r, brush))
 }
 
-fn paint_grip(dc: HDC, r: RECT, scale: Scale, upright: bool, brush: HBRUSH) {
+fn paint_grip(dc: HDC, r: RECT, scale: Scale, upright: bool, brush: HBRUSH) -> bool {
     // SAFETY: live DC and brush; the caller checked that the local RECT is drawable.
-    unsafe {
-        FrameRect(dc, &raw const r, brush);
+    if unsafe { FrameRect(dc, &raw const r, brush) } == 0 {
+        return false;
     }
     let x = r.left + size_x(r) / 2;
     let y = r.top + size_y(r) / 2;
@@ -324,7 +344,7 @@ fn paint_grip(dc: HDC, r: RECT, scale: Scale, upright: bool, brush: HBRUSH) {
                 (along, across)
             };
             let (left, top) = (x + dx, y + dy);
-            fill_with(
+            if !fill_with(
                 dc,
                 RECT {
                     left,
@@ -333,9 +353,12 @@ fn paint_grip(dc: HDC, r: RECT, scale: Scale, upright: bool, brush: HBRUSH) {
                     bottom: top + dot,
                 },
                 brush,
-            );
+            ) {
+                return false;
+            }
         }
     }
+    true
 }
 
 fn selected(dc: HDC, object: HGDIOBJ) -> bool {
@@ -455,9 +478,9 @@ fn fit_label(
     SIZE::default()
 }
 
-fn draw_label(dc: HDC, text: &mut [u16], mut area: RECT, size: SIZE, wrap: bool) {
+fn draw_label(dc: HDC, text: &mut [u16], mut area: RECT, size: SIZE, wrap: bool) -> bool {
     if text.is_empty() || !drawable(area) {
-        return;
+        return false;
     }
     let format = if wrap {
         if fits(size, area) {
@@ -469,12 +492,10 @@ fn draw_label(dc: HDC, text: &mut [u16], mut area: RECT, size: SIZE, wrap: bool)
     };
     // SAFETY: the local bounded buffer and RECT are valid for the call, and
     // DT_MODIFYSTRING and DT_NOCLIP are not requested.
-    unsafe {
-        DrawTextW(dc, text, &raw mut area, format);
-    }
+    unsafe { DrawTextW(dc, text, &raw mut area, format) > 0 }
 }
 
-fn shape<const N: usize>(dc: HDC, r: RECT, path: [(i32, i32); N], color: COLORREF) {
+fn shape<const N: usize>(dc: HDC, r: RECT, path: [(i32, i32); N], color: COLORREF) -> bool {
     let coord = |grid: i32, span: i32| ((i64::from(grid) * i64::from(span) + 12) / 24) as i32;
     let points = path.map(|(x, y)| POINT {
         x: r.left + coord(x, size_x(r)),
@@ -482,15 +503,12 @@ fn shape<const N: usize>(dc: HDC, r: RECT, path: [(i32, i32); N], color: COLORRE
     });
     // SAFETY: saved DC with stock DC_BRUSH and NULL_PEN selected; Polygon only
     // reads this local (at most 13 point) array.
-    unsafe {
-        SetDCBrushColor(dc, color);
-        let _ = Polygon(dc, &points);
-    }
+    unsafe { SetDCBrushColor(dc, color).0 != u32::MAX && Polygon(dc, &points).as_bool() }
 }
 
-fn glyph(dc: HDC, r: RECT, id: i32, color: bool, fg: COLORREF, face: COLORREF) {
+fn glyph(dc: HDC, r: RECT, id: i32, color: bool, fg: COLORREF, face: COLORREF) -> bool {
     if !select_stock(dc, DC_BRUSH) || !select_stock(dc, NULL_PEN) {
-        return;
+        return false;
     }
     // SAFETY: this raster mix mode applies only to the caller's saved DC state.
     unsafe {
@@ -513,10 +531,10 @@ fn glyph(dc: HDC, r: RECT, id: i32, color: bool, fg: COLORREF, face: COLORREF) {
             (4, 23),
         ];
         let lines = if color { rgb(0x53, 0x39, 0x25) } else { face };
-        shape(dc, r, paper, if color { rgb(0xf7, 0xdb, 0xa2) } else { fg });
-        shape(dc, r, [(7, 6), (17, 6), (17, 8), (7, 8)], lines);
-        shape(dc, r, [(7, 10), (17, 10), (17, 12), (7, 12)], lines);
-        shape(dc, r, [(11, 15), (17, 15), (17, 17), (11, 17)], lines);
+        shape(dc, r, paper, if color { rgb(0xf7, 0xdb, 0xa2) } else { fg })
+            && shape(dc, r, [(7, 6), (17, 6), (17, 8), (7, 8)], lines)
+            && shape(dc, r, [(7, 10), (17, 10), (17, 12), (7, 12)], lines)
+            && shape(dc, r, [(11, 15), (17, 15), (17, 17), (11, 17)], lines)
     } else {
         let left = [
             (1, 4),
@@ -539,20 +557,20 @@ fn glyph(dc: HDC, r: RECT, id: i32, color: bool, fg: COLORREF, face: COLORREF) {
             (13, 21),
         ];
         let lines = if color { rgb(0x1b, 0x46, 0x54) } else { face };
-        shape(dc, r, left, if color { FOCUS } else { fg });
-        shape(dc, r, right, if color { rgb(0xa5, 0xca, 0xf4) } else { fg });
-        shape(
-            dc,
-            r,
-            [(3, 8), (7, 8), (9, 9), (9, 11), (7, 10), (3, 10)],
-            lines,
-        );
-        shape(
-            dc,
-            r,
-            [(15, 9), (17, 8), (21, 8), (21, 10), (17, 10), (15, 11)],
-            lines,
-        );
+        shape(dc, r, left, if color { FOCUS } else { fg })
+            && shape(dc, r, right, if color { rgb(0xa5, 0xca, 0xf4) } else { fg })
+            && shape(
+                dc,
+                r,
+                [(3, 8), (7, 8), (9, 9), (9, 11), (7, 10), (3, 10)],
+                lines,
+            )
+            && shape(
+                dc,
+                r,
+                [(15, 9), (17, 8), (21, 8), (21, 10), (17, 10), (15, 11)],
+                lines,
+            )
     }
 }
 
@@ -579,11 +597,13 @@ pub(super) fn button(
     font: HFONT,
     state: u32,
     hot: bool,
-) {
-    if !drawable(r) || !(201..=204).contains(&id) {
-        return;
+) -> bool {
+    if !drawable(r) || !matches!(id, 201..=204 | 220 | 221) {
+        return false;
     }
-    let Some(scale) = Scale::new(dpi) else { return };
+    let Some(scale) = Scale::new(dpi) else {
+        return false;
+    };
     // The 03 controls read at most 63 UTF-16 units. Do not split a surrogate
     // pair. Use the resulting length with GDI, not a scan of caller memory.
     let mut utf16 = [0u16; 63];
@@ -600,11 +620,11 @@ pub(super) fn button(
 
     // The saved DC must drop before the final fitted font on every return path.
     let mut owned_font = None;
-    let Some(saved) = SavedDc::new(dc) else {
-        return;
+    let Some(saved) = save_button(dc, id) else {
+        return false;
     };
     if !saved.clip(r) {
-        return;
+        return false;
     }
     let hc = high_contrast();
     let doc = matches!(id, 201 | 202);
@@ -657,12 +677,36 @@ pub(super) fn button(
     } else {
         0
     };
-    fill(dc, r, base);
-    outline(dc, inset(r, one, one), scale.px(7), stroke, edge, face);
+    if !fill(dc, r, base) || !outline(dc, inset(r, one, one), scale.px(7), stroke, edge, face) {
+        return false;
+    }
 
-    let content = inset(r, scale.px(5), scale.px(3));
+    let mut content = inset(r, scale.px(5), scale.px(3));
+    if matches!(id, 220 | 221) {
+        content.bottom -= scale.px(5);
+        let x = r.left + size_x(r) / 2;
+        let y = r.bottom - scale.px(6);
+        let (dx, dy) = if mode == 1 {
+            (scale.px(3), one)
+        } else {
+            (scale.px(2), scale.px(2))
+        };
+        if !round_fill(
+            dc,
+            RECT {
+                left: x - dx,
+                top: y - dy,
+                right: x + dx + one,
+                bottom: y + dy + one,
+            },
+            dy,
+            fg,
+        ) {
+            return false;
+        }
+    }
     if !drawable(content) {
-        return;
+        return false;
     }
     let mut spec = font_spec(dc, font, fg);
     if hc && spec.lfQuality != NONANTIALIASED_QUALITY {
@@ -674,9 +718,9 @@ pub(super) fn button(
     if !doc {
         if !text.is_empty() {
             let size = fit_label(dc, &mut owned_font, spec, scale, text, content, true);
-            draw_label(dc, text, content, size, true);
+            return draw_label(dc, text, content, size, true);
         }
-        return;
+        return false;
     }
 
     let side = scale.px(24);
@@ -685,9 +729,9 @@ pub(super) fn button(
     if text.is_empty() {
         if side > 0 && side <= size_x(content) && side <= size_y(content) {
             let x = content.left + (size_x(content) - side) / 2;
-            glyph(dc, square(x, y, side), id, original_color, fg, face);
+            return glyph(dc, square(x, y, side), id, original_color, fg, face);
         }
-        return;
+        return false;
     }
 
     let full = measure(dc, text, size_x(content), false);
@@ -695,14 +739,15 @@ pub(super) fn button(
     let row = (side + gap).saturating_add(full.cx);
     if side > 0 && side <= size_y(content) && row <= size_x(content) && fits(full, content) {
         let x = content.left + (size_x(content) - row) / 2;
-        glyph(dc, square(x, y, side), id, original_color, fg, face);
+        if !glyph(dc, square(x, y, side), id, original_color, fg, face) {
+            return false;
+        }
         let label = RECT {
             left: x + side + gap,
             right: x + row,
             ..content
         };
-        draw_label(dc, text, label, full, false);
-        return;
+        return draw_label(dc, text, label, full, false);
     }
 
     // Preserve the full glyph if a smaller label fits below it; otherwise
@@ -717,13 +762,36 @@ pub(super) fn button(
         if fits(small, below) {
             let x = content.left + (size_x(content) - side) / 2;
             let top = content.top + (size_y(content) - side - gap - small.cy) / 2;
-            glyph(dc, square(x, top, side), id, original_color, fg, face);
+            if !glyph(dc, square(x, top, side), id, original_color, fg, face) {
+                return false;
+            }
             below.top = top + side + gap;
             below.bottom = below.top + small.cy;
-            draw_label(dc, text, below, small, false);
-            return;
+            return draw_label(dc, text, below, small, false);
         }
     }
     let size = fit_label(dc, &mut owned_font, spec, scale, text, content, true);
-    draw_label(dc, text, content, size, true);
+    draw_label(dc, text, content, size, true)
+}
+
+pub(super) fn selection_mark(dc: HDC, r: RECT, dpi: u32) -> bool {
+    let Some(scale) = Scale::new(dpi) else {
+        return false;
+    };
+    let y = r.top + size_y(r) / 2;
+    let ink = if high_contrast() {
+        sys_color(COLOR_HIGHLIGHTTEXT)
+    } else {
+        FOCUS
+    };
+    fill(
+        dc,
+        RECT {
+            left: r.left + scale.px(6),
+            right: r.left + scale.px(8),
+            top: y - scale.px(5),
+            bottom: y + scale.px(5),
+        },
+        ink,
+    )
 }

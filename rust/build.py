@@ -5,6 +5,7 @@ import hashlib
 import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import tomllib
@@ -31,8 +32,21 @@ win::parity::queued_space_cancel_and_shortcut_identity
 win::parity::real_hwnd_matrix_192_and_glyphs
 win::profile_test::op03_file_compatibility
 win::raster::frames_include_focus_and_foreground_ink
+win::raster::glass_workspace_and_tile_readback
+win::raster::glass_retry_after_failed_background
+win::raster::fallback_requires_complete_child
+win::raster::composition::rejected_hresult_requires_verified_cleanup
+win::glass::nested_draw_preserves_renderer
+win::steps::tests::selected_tile_name
+win::steps::tests::return_to_launch_control
 win::raster::high_contrast_uses_system_ink_and_preserves_dc
 win::steps::tests::coordinates_reach_receipt_and_return
+win::steps::tests::glass_states_and_system_contrast
+win::steps::tests::glass_refresh_includes_settings
+win::steps::tests::glass_selection_survives_cancel
+win::steps::tests::glass_task_fallback
+win::steps::tests::glass_refusal_preserves_context
+win::parity::glass_matrix_and_resources
 win::steps::tests::tile_selection_is_independent_of_focus
 win::steps::tests::step_session_rejects_replay_and_foreign_input
 win::workspace_tests::workspace_editor_flags_are_session_only
@@ -104,6 +118,21 @@ def seed(registry, home, lock):
         copy(Path('cache') / index / f'{name}-{version}.crate', pkg['checksum'])
 
 
+def check_tree(folder):
+    # Inspect before descending, including the reuse case and dangling links.
+    # Private build tree, no concurrent writers; not a sandbox against races.
+    pending = [folder]
+    while pending:
+        path = pending.pop()
+        info = path.lstat()
+        if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise SystemExit(f'Redirected build path: {path}')
+        if stat.S_ISDIR(info.st_mode):
+            pending.extend(path.iterdir())
+        elif not stat.S_ISREG(info.st_mode):
+            raise SystemExit(f'Unexpected build path: {path}')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--rust-bin', required=True, type=Path)
@@ -136,6 +165,8 @@ def main():
         folder.mkdir()
         checked(folder)
         seed(registry, folder / 'cargo', lock)
+    else:
+        check_tree(folder)
     checked(folder / 'cargo')
     for name in ('config','config.toml'):
         if os.path.lexists(folder / 'cargo' / name):

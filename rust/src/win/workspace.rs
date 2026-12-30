@@ -42,7 +42,8 @@ pub(super) struct Workspace {
     tile_visibility: Cell<[bool; 2]>,
     tile_serial: Cell<u64>,
     menu_open: Cell<bool>,
-    epochs: Cell<[Option<u64>; 2]>,
+    pub(super) epochs: Cell<[Option<u64>; 2]>,
+    pub(super) origin: Cell<Option<(i32, u64)>>,
     mouse: Cell<Option<PanelPress>>,
     key: Cell<Option<PanelPress>>,
     dispatch: Cell<Option<PanelPress>>,
@@ -55,6 +56,7 @@ impl Workspace {
         self.tile_serial.set(0);
         self.menu_open.set(false);
         self.epochs.set([None; 2]);
+        self.origin.set(None);
         self.mouse.set(None);
         self.key.set(None);
         self.dispatch.set(None);
@@ -115,7 +117,7 @@ impl Desk {
             .workspace
             .selected
             .get()
-            .is_some_and(|id| !tiles[(id - TILE_RECEIPT) as usize])
+            .is_some_and(|id| !editing && !tiles[(id - TILE_RECEIPT) as usize])
         {
             self.select_tile(None);
         }
@@ -195,6 +197,11 @@ impl Desk {
         if !self.placing.get() {
             self.present_windows(token);
         }
+        for role in [Role::Receipt, Role::Book] {
+            if self.ready_for(token) {
+                self.update_task(host, role);
+            }
+        }
     }
 
     pub(super) fn present_windows(&self, token: (HWND, u64)) {
@@ -250,8 +257,50 @@ impl Desk {
     pub(super) fn select_tile(&self, tile: Option<i32>) {
         let previous = self.workspace.selected.replace(tile);
         if previous != tile {
+            let token = self.token();
             for id in previous.into_iter().chain(tile) {
-                invalidate(self.control(id));
+                if self.token() != token || self.workspace.selected.get() != tile {
+                    return;
+                }
+                let c = self.control(id);
+                if !alive(c) {
+                    continue;
+                }
+                let base = if id == TILE_RECEIPT {
+                    "Квитанция"
+                } else {
+                    "Книга"
+                };
+                let chosen = tile == Some(id);
+                let name = if chosen {
+                    format!("{base} — выбрано")
+                } else {
+                    base.to_owned()
+                };
+                set_text(c, &name);
+                if self.token() != token
+                    || self.workspace.selected.get() != tile
+                    || self.control(id) != c
+                {
+                    return;
+                }
+                invalidate(c);
+                // Only a visible own control may announce a change outside the process.
+                if unsafe { IsWindowVisible(c) }.as_bool() {
+                    let event = if chosen {
+                        EVENT_OBJECT_SELECTION
+                    } else {
+                        EVENT_OBJECT_SELECTIONREMOVE
+                    };
+                    unsafe {
+                        windows::Win32::UI::Accessibility::NotifyWinEvent(
+                            event,
+                            c,
+                            OBJID_CLIENT.0,
+                            0,
+                        )
+                    };
+                }
             }
         }
     }
@@ -282,7 +331,7 @@ impl Desk {
             return;
         };
         self.select_tile(Some(id));
-        self.open_document(host, index);
+        self.open_document(host, index, id);
     }
 
     pub(super) fn move_tile_selection(&self, from: i32, key: usize) {
@@ -376,27 +425,32 @@ impl Desk {
         }
     }
 
-    pub(super) fn draw_tile(&self, item: DRAWITEMSTRUCT, index: usize) {
+    pub(super) fn draw_tile(&self, item: DRAWITEMSTRUCT, index: usize, text: &str) -> bool {
         let id = item.CtlID as i32;
         let mut state = item.itemState.0;
-        if self.workspace.selected.get() == Some(id) {
+        let selected = self.workspace.selected.get() == Some(id);
+        if selected {
             state |= ODS_SELECTED.0;
         }
-        let text = get_text(item.hwndItem);
         let text_font = HFONT(send(item.hwndItem, WM_GETFONT, 0, 0).0 as *mut c_void);
         let doc = RECEIPT + index as i32;
         let dpi = self.dpi.get();
-        paint::button(
+        if !paint::button(
             item.hDC,
             item.rcItem,
             dpi,
             doc,
             glyph(self.view().0, doc),
-            &text,
+            text,
             text_font,
             state,
             false,
-        );
+        ) {
+            return false;
+        }
+        if selected && !paint::selection_mark(item.hDC, item.rcItem, dpi) {
+            return false;
+        }
         // Selection changes the face; the separate inset focus rectangle remains
         // visible on both selected and unselected faces, including high contrast.
         if state & ODS_FOCUS.0 != 0 {
@@ -409,9 +463,10 @@ impl Desk {
             };
             if nonempty(r) {
                 // SAFETY: DRAWITEM supplies the borrowed DC; r lives through the call.
-                let _ = unsafe { DrawFocusRect(item.hDC, &r) };
+                return unsafe { DrawFocusRect(item.hDC, &r) }.as_bool();
             }
         }
+        true
     }
 
     fn panel_press(&self, id: i32, c: HWND) -> Option<PanelPress> {
@@ -470,6 +525,11 @@ impl Desk {
             host.switch_existing(ROLES[index], press.epoch)
         });
         if self.ready_for(token) {
+            if switched {
+                self.workspace
+                    .origin
+                    .set(press.map(|p| (WINDOW_RECEIPT + index as i32, p.epoch)));
+            }
             self.status(if switched {
                 if self.view().1 { PREVIEW } else { "" }
             } else if host.recovery_needed() {

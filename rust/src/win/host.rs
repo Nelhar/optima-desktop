@@ -117,7 +117,7 @@ impl Host {
         }
         let host = Rc::new(Self {
             windows: Default::default(),
-            desk: desk::Desk::new(initial),
+            desk: desk::Desk::new(initial, !hidden && cfg!(feature = "minimal-glass")),
             pair: Default::default(),
             changing: Cell::new(false),
             closing: Cell::new(false),
@@ -325,6 +325,7 @@ impl Host {
         };
         if self.hidden {
             w.minimized.set(false);
+            self.desk.update_task(self, w.role);
             self.simulated.set(Some(w.role));
         } else {
             unsafe {
@@ -722,6 +723,9 @@ impl Host {
                 }
             }
             WM_SIZE => {
+                if e.role != Desk && e.ready.get() {
+                    self.desk.update_task(self, e.role);
+                }
                 if wp.0 != SIZE_MINIMIZED as usize {
                     // A fresh user size supersedes a failed DPI suggestion.
                     // For nested WM_SIZE the outer handler verifies the final frame.
