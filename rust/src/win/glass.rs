@@ -10,6 +10,10 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, GdiFlush, SIMPLEREGION, SelectObject, SetDIBitsToDevice,
+};
+use windows::Win32::Graphics::Gdi::{
     ERROR, GM_COMPATIBLE, GetClipBox, GetGraphicsMode, GetLayout, GetMapMode, HDC,
     IntersectClipRect, LPtoDP, MM_TEXT, NULLREGION, RestoreDC, SaveDC, SetViewportOrgEx,
     SetWindowOrgEx,
@@ -69,9 +73,18 @@ impl SavedDc {
     }
 
     fn restore(&mut self) -> bool {
-        let level = std::mem::take(&mut self.1);
+        // Keep the level for one cleanup attempt in Drop if restoration fails.
+        let level = self.1;
+        #[cfg(test)]
+        if level != 0 && trip(&REFUSE_RESTORE) {
+            return false;
+        }
         // SAFETY: restore the exact stack level saved on this HDC.
-        level == 0 || unsafe { RestoreDC(self.0, level) }.as_bool()
+        if level != 0 && !unsafe { RestoreDC(self.0, level) }.as_bool() {
+            return false;
+        }
+        self.1 = 0;
+        true
     }
 }
 
@@ -85,12 +98,14 @@ struct Area {
     dc: SavedDc,
     logical: RECT,
     device: RECT,
+    full: bool,
 }
 
 impl Area {
     fn new(dc: HDC, rect: RECT) -> Option<Self> {
         let saved = SavedDc::new(dc)?;
         let mut logical = RECT::default();
+        let full;
         // SAFETY: the DC is saved; all output pointers refer to local storage.
         let device = unsafe {
             // Owner draw (including raster.rs) can translate MM_TEXT through
@@ -110,6 +125,7 @@ impl Area {
             if clip.0 == ERROR || clip == NULLREGION || !valid(logical) {
                 return None;
             }
+            full = clip == SIMPLEREGION && logical == rect;
             let mut corners = [
                 POINT {
                     x: logical.left,
@@ -147,6 +163,7 @@ impl Area {
             dc: saved,
             logical,
             device,
+            full,
         })
     }
 }
@@ -275,6 +292,78 @@ fn with_renderer(resources: &Resources, draw: impl FnOnce(&mut Renderer) -> bool
     drawn
 }
 
+#[cfg(test)]
+thread_local! {
+    static DRAWS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static BOUND_PIXELS: Cell<i64> = const { Cell::new(0) };
+    pub(super) static REFUSE_END: Cell<u8> = const { Cell::new(0) };
+    pub(super) static REFUSE_RESTORE: Cell<u8> = const { Cell::new(0) };
+    static SHORT_COPY: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+fn trip(counter: &'static std::thread::LocalKey<Cell<u8>>) -> bool {
+    let n = counter.get();
+    counter.set(n.saturating_sub(1));
+    n == 1
+}
+
+#[test]
+fn short_button_copy_repaints_whole_frame() {
+    use super::{Host, Role, raster};
+    super::paint::TEST_HC.set(Some(false));
+    let app = Host::new(true, Default::default()).unwrap();
+    assert!(app.activate(Role::Desk));
+    let draw = || raster::capture(&app, Role::Desk);
+    let reference = draw();
+    let before = unsafe { super::GetFocus() };
+    app.desk.glass_requested.set(true);
+    let first = draw();
+    assert!(first != reference && draw() == first);
+    raster::verify_backend(&app, true);
+    SHORT_COPY.set(true);
+    let fallback = draw();
+    assert!(!SHORT_COPY.get());
+    assert!(
+        app.desk.glass_failed.get(),
+        "short button transfer accepted"
+    );
+    assert!(
+        reference == fallback && draw() == reference,
+        "mixed fallback frame"
+    );
+    raster::verify_backend(&app, false);
+    assert_eq!(before, unsafe { super::GetFocus() });
+    app.shutdown();
+}
+
+#[test]
+fn repeated_button_reuses_only_identical_pixels() {
+    use super::{Host, Role, child, focus, raster};
+    super::paint::TEST_HC.set(Some(false));
+    let app = Host::new(true, Default::default()).unwrap();
+    app.desk.glass_requested.set(true);
+    assert!(app.activate(Role::Desk));
+    let h = app.root(Role::Desk);
+    let first = child(h, 201);
+    let draw = || raster::control_pixels(h, first);
+    assert!(focus(first));
+    let reference = draw();
+    assert!(reference.iter().any(|&v| v != 0));
+    assert!(draw() == reference);
+    let before = DRAWS.get();
+    assert!(draw() == reference);
+    assert_eq!(DRAWS.get(), before, "identical button rerasterized");
+    assert!(focus(child(h, 202)));
+    let changed = draw();
+    assert!(changed != reference, "stale focus in button");
+    assert!(draw() == changed && draw() == changed);
+    assert!(focus(first));
+    assert!(draw() == reference);
+    assert!(!app.desk.glass_failed.get());
+    app.shutdown();
+}
+
 fn render(
     factory: &ID2D1Factory,
     slot: &mut Option<Target>,
@@ -287,10 +376,18 @@ fn render(
     }
     let Some(target) = slot else { return false };
     let rt = &target.rt;
+    #[cfg(test)]
+    DRAWS.set(DRAWS.get() + 1);
     // SAFETY: the live DC stays saved and bound until the paired EndDraw.
     if unsafe { rt.BindDC(area.dc.0, &area.device) }.is_err() {
         *slot = None;
         return false;
+    }
+    #[cfg(test)]
+    {
+        let r = area.device;
+        BOUND_PIXELS
+            .set(BOUND_PIXELS.get() + i64::from(r.right - r.left) * i64::from(r.bottom - r.top));
     }
     // SAFETY: no other drawing session owns this target or its brush.
     unsafe {
@@ -304,6 +401,8 @@ fn render(
     });
     // SAFETY: the session above is active and the HDC is still normalized.
     let drawn = unsafe { rt.EndDraw(None, None) }.is_ok();
+    #[cfg(test)]
+    let drawn = drawn && !trip(&REFUSE_END);
     let restored = area.dc.restore();
     if !drawn {
         *slot = None; // Drop the failed target and brush; recreate on the next paint.
@@ -439,6 +538,26 @@ impl Canvas<'_> {
     }
 }
 
+// The stored plan may still describe the previous client during a resize.
+// Check the exact partition before omitting any pixels from the D2D pass.
+fn covers_client(client: RECT, plan: &Plan) -> bool {
+    let parts = [plan.system, plan.islands, plan.work];
+    let pixels = |r: RECT| i64::from(r.right - r.left) * i64::from(r.bottom - r.top);
+    parts.iter().enumerate().all(|(i, r)| {
+        valid(*r)
+            && r.left >= client.left
+            && r.top >= client.top
+            && r.right <= client.right
+            && r.bottom <= client.bottom
+            && parts[..i].iter().all(|other| {
+                r.left >= other.right
+                    || r.right <= other.left
+                    || r.top >= other.bottom
+                    || r.bottom <= other.top
+            })
+    }) && parts.into_iter().map(pixels).sum::<i64>() == pixels(client)
+}
+
 pub(super) fn background(
     resources: &Resources,
     dc: HDC,
@@ -456,53 +575,68 @@ pub(super) fn background(
             let Some(mut area) = Area::new(dc, client) else {
                 return false;
             };
-            render(
-                &renderer.d2d,
-                &mut renderer.desk,
-                &mut area,
-                dpi,
-                |canvas| {
-                    canvas.clear(DESK);
-                    for band in [plan.system, plan.islands] {
-                        let r = canvas.rect(band);
-                        canvas.round(r, RADIUS, NAV);
-                        canvas.stroke(r.inset(0.5), RADIUS - 0.5, 1.0, EDGE);
-                    }
-                    for frame in plan.frames {
-                        let r = canvas.rect(frame);
-                        canvas.round(r, RADIUS, GROUP);
-                        canvas.stroke(r.inset(0.5), RADIUS - 0.5, 1.0, EDGE);
-                    }
-                    if editing {
-                        let upright = [
-                            plan.system.top == client.top && plan.system.bottom == client.bottom,
-                            plan.islands.top == plan.work.top
-                                && plan.islands.bottom == plan.work.bottom,
-                        ];
-                        for (grip, upright) in plan.grips.into_iter().zip(upright) {
-                            let r = canvas.rect(grip);
-                            if (r.width().min(r.height()) + 0.5 * canvas.dip) >= 18.0 {
-                                canvas.stroke(r.inset(0.5), RADIUS - 0.5, 1.0, INK);
-                                let (x, y) = ((r.0 + r.2) * 0.5, (r.1 + r.3) * 0.5);
-                                for along in [-5.0, 0.0, 5.0] {
-                                    for across in [-2.5, 2.5] {
-                                        let (dx, dy) = if upright {
-                                            (across, along)
-                                        } else {
-                                            (along, across)
-                                        };
-                                        canvas.dot(x + dx, y + dy, 1.0, INK);
-                                    }
+            let draw = |canvas: &Canvas<'_>| {
+                canvas.clear(DESK);
+                for band in [plan.system, plan.islands] {
+                    let r = canvas.rect(band);
+                    canvas.round(r, RADIUS, NAV);
+                    canvas.stroke(r.inset(0.5), RADIUS - 0.5, 1.0, EDGE);
+                }
+                for frame in plan.frames {
+                    let r = canvas.rect(frame);
+                    canvas.round(r, RADIUS, GROUP);
+                    canvas.stroke(r.inset(0.5), RADIUS - 0.5, 1.0, EDGE);
+                }
+                if editing {
+                    let upright = [
+                        plan.system.top == client.top && plan.system.bottom == client.bottom,
+                        plan.islands.top == plan.work.top
+                            && plan.islands.bottom == plan.work.bottom,
+                    ];
+                    for (grip, upright) in plan.grips.into_iter().zip(upright) {
+                        let r = canvas.rect(grip);
+                        if (r.width().min(r.height()) + 0.5 * canvas.dip) >= 18.0 {
+                            canvas.stroke(r.inset(0.5), RADIUS - 0.5, 1.0, INK);
+                            let (x, y) = ((r.0 + r.2) * 0.5, (r.1 + r.3) * 0.5);
+                            for along in [-5.0, 0.0, 5.0] {
+                                for across in [-2.5, 2.5] {
+                                    let (dx, dy) = if upright {
+                                        (across, along)
+                                    } else {
+                                        (along, across)
+                                    };
+                                    canvas.dot(x + dx, y + dy, 1.0, INK);
                                 }
                             }
                         }
-                        if let Some(marker) = marker.filter(|r| valid(*r)) {
-                            canvas.fill(canvas.rect(marker), LIGHT_FOCUS);
-                            canvas.stroke(canvas.rect(marker).inset(0.5), 1.0, 1.0, DARK_FOCUS);
-                        }
                     }
-                },
-            )
+                    if let Some(marker) = marker.filter(|r| valid(*r)) {
+                        canvas.fill(canvas.rect(marker), LIGHT_FOCUS);
+                        canvas.stroke(canvas.rect(marker).inset(0.5), 1.0, 1.0, DARK_FOCUS);
+                    }
+                }
+            };
+            let bands = [plan.system, plan.islands];
+            // Only partition a complete, integer-scale repaint. A drag cue
+            // may cross the work area. Keep the original path for a partial
+            // clip, a stale plan during resize or fractional pixel snapping.
+            if !area.full
+                || marker.is_some()
+                || !matches!(dpi, 96.0 | 192.0)
+                || !covers_client(client, plan)
+            {
+                return render(&renderer.d2d, &mut renderer.desk, &mut area, dpi, draw);
+            }
+            // The work area is opaque and contains no Glass primitives.
+            // Restore the caller's mapping before binding either panel.
+            let rgb = windows::Win32::Foundation::COLORREF(DESK.swap_bytes() >> 8);
+            area.dc.restore()
+                && super::paint::fill(dc, plan.work, rgb)
+                && bands.into_iter().all(|band| {
+                    Area::new(dc, band).is_some_and(|mut part| {
+                        render(&renderer.d2d, &mut renderer.desk, &mut part, dpi, draw)
+                    })
+                })
         })
 }
 
@@ -681,6 +815,142 @@ struct CachedContent {
     size: (f32, f32),
     text: String,
     content: Content,
+    last: Option<ButtonKey>,
+    pixels: Vec<u32>,
+}
+
+// Text, ID and layout dimensions already belong to CachedContent. Pixel dimensions
+// and DPI must be compared separately: identical DIP sizes can hide a DPI change.
+#[derive(Clone, Copy, PartialEq)]
+struct ButtonKey {
+    rect: RECT,
+    dpi: f32,
+    mode: u8,
+    state: u32,
+    hot: bool,
+    selected: bool,
+    minimized: bool,
+}
+
+// Only our own opaque button pixels. Never sample the destination DC. Keep no
+// GDI objects between paints. The first draw and partial updates stay direct.
+fn paint_button(
+    entry: &mut CachedContent,
+    key: ButtonKey,
+    area: &mut Area,
+    draw: impl FnOnce(&Content, &mut Area) -> bool,
+) -> bool {
+    let r = key.rect;
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let count = i64::from(w) * i64::from(h);
+    // At most eight 32 KiB buffers per renderer. No desktop-sized cache.
+    if !area.full || r.left != 0 || r.top != 0 || count > 8192 {
+        return draw(&entry.content, area);
+    }
+    if entry.last != Some(key) {
+        entry.last = Some(key);
+        entry.pixels = Vec::new();
+        return draw(&entry.content, area);
+    }
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    if entry.pixels.is_empty() {
+        let Some(pixels) = button_pixels(&info, r, |local| draw(&entry.content, local)) else {
+            return false;
+        };
+        entry.pixels = pixels;
+    }
+    if entry.pixels.len() != count as usize {
+        return false;
+    }
+    let dest = area.device;
+    // Only tests can ask the OS to transfer fewer rows than the button height.
+    let scans = h as u32;
+    #[cfg(test)]
+    let scans = limited_lines(entry.id, scans);
+    // SAFETY: Area normalized the destination; the same key fixes dimensions
+    // and pitch. The vector outlives this synchronous transfer.
+    let lines = unsafe {
+        SetDIBitsToDevice(
+            area.dc.0,
+            dest.left,
+            dest.top,
+            w as u32,
+            h as u32,
+            0,
+            0,
+            0,
+            scans,
+            entry.pixels.as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
+        )
+    };
+    #[cfg(test)]
+    let lines = observed_lines(scans, h, lines);
+    area.dc.restore() && lines == h
+}
+
+fn button_pixels(
+    info: &BITMAPINFO,
+    rect: RECT,
+    draw: impl FnOnce(&mut Area) -> bool,
+) -> Option<Vec<u32>> {
+    let header = &info.bmiHeader;
+    let count = -i64::from(header.biHeight) * i64::from(header.biWidth);
+    if header.biWidth <= 0
+        || header.biPlanes != 1
+        || header.biBitCount != 32
+        || header.biCompression != BI_RGB.0
+        || !(1..=8192).contains(&count)
+    {
+        return None;
+    }
+    let count = count as usize;
+    struct Scratch(HDC, windows::Win32::Graphics::Gdi::HBITMAP);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            // SAFETY: exclusive DC, deleted before the selected bitmap.
+            unsafe {
+                let _ = DeleteDC(self.0);
+                let _ = DeleteObject(self.1.into());
+            }
+        }
+    }
+    let mut bits = std::ptr::null_mut();
+    // SAFETY: positive bounded 32-bit top-down DIB. No other DC selects it;
+    // flush before reading and copy before dropping the scratch objects.
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return None;
+        }
+        let Ok(image) = CreateDIBSection(Some(dc), info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(dc);
+            return None;
+        };
+        let _scratch = Scratch(dc, image);
+        if bits.is_null() || SelectObject(dc, image.into()).is_invalid() {
+            return None;
+        }
+        let ptr = bits.cast::<u32>();
+        ptr.write_bytes(0, count);
+        let mut local = Area::new(dc, rect)?;
+        if !draw(&mut local) || !GdiFlush().as_bool() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(ptr, count).to_vec())
+    }
 }
 
 fn label(
@@ -888,6 +1158,8 @@ pub(super) fn button(
                 size,
                 text: text.to_owned(),
                 content,
+                last: None,
+                pixels: Vec::new(),
             };
             if let Some(slot) = renderer.captions.get_mut(index) {
                 *slot = entry;
@@ -895,52 +1167,93 @@ pub(super) fn button(
                 renderer.captions.push(entry);
             }
         }
-        let content = &renderer.captions[index].content;
         let glyphs = &renderer.glyphs;
-        render(
-            &renderer.d2d,
-            &mut renderer.controls,
-            &mut area,
+        let key = ButtonKey {
+            rect,
             dpi,
-            |canvas| {
-                let r = canvas.rect(rect);
-                // A DC target copies a rectangle. Recreate the known opaque
-                // underlay in the corners instead of reading destination pixels.
-                canvas.clear(style.underlay);
-                canvas.round(r, RADIUS, style.face);
-                canvas.stroke(r.inset(0.5), RADIUS - 0.5, 1.0, style.edge);
-                if selected && id >= 218 && r.height() >= 16.0 && r.width() >= 18.0 {
-                    let y = (r.1 + r.3) * 0.5;
-                    canvas.round(
-                        BoxDip(r.0 + 6.0, y - 5.0, r.0 + 8.0, y + 5.0),
-                        1.0,
-                        style.focus,
-                    );
-                }
-                if let Some((x, y)) = content.glyph {
-                    glyphs.draw(
-                        canvas,
-                        (r.0 + x, r.1 + y),
-                        matches!(id, 201 | 218),
-                        mode == 1 && !disabled,
-                        style,
-                    );
-                }
-                if let Some(label) = &content.label {
-                    canvas.label(label, r, style.ink);
-                }
-                if is_window(id) && r.width() >= 16.0 && r.height() >= 16.0 {
-                    let (x, y) = ((r.0 + r.2) * 0.5, r.3 - 6.0);
-                    if minimized {
-                        canvas.round(BoxDip(x - 3.0, y - 1.0, x + 3.0, y + 1.0), 1.0, style.focus);
-                    } else {
-                        canvas.dot(x, y, 1.75, style.focus);
+            mode,
+            state,
+            hot,
+            selected,
+            minimized,
+        };
+        paint_button(
+            &mut renderer.captions[index],
+            key,
+            &mut area,
+            |content, area| {
+                render(&renderer.d2d, &mut renderer.controls, area, dpi, |canvas| {
+                    let r = canvas.rect(rect);
+                    // A DC target copies a rectangle. Recreate the known opaque
+                    // underlay in the corners instead of reading destination pixels.
+                    canvas.clear(style.underlay);
+                    canvas.round(r, RADIUS, style.face);
+                    canvas.stroke(r.inset(0.5), RADIUS - 0.5, 1.0, style.edge);
+                    if selected && id >= 218 && r.height() >= 16.0 && r.width() >= 18.0 {
+                        let y = (r.1 + r.3) * 0.5;
+                        canvas.round(
+                            BoxDip(r.0 + 6.0, y - 5.0, r.0 + 8.0, y + 5.0),
+                            1.0,
+                            style.focus,
+                        );
                     }
-                }
-                if focus {
-                    canvas.stroke(r.inset(3.0), RADIUS - 3.0, 2.0, style.focus);
-                }
+                    if let Some((x, y)) = content.glyph {
+                        glyphs.draw(
+                            canvas,
+                            (r.0 + x, r.1 + y),
+                            matches!(id, 201 | 218),
+                            mode == 1 && !disabled,
+                            style,
+                        );
+                    }
+                    if let Some(label) = &content.label {
+                        canvas.label(label, r, style.ink);
+                    }
+                    if is_window(id) && r.width() >= 16.0 && r.height() >= 16.0 {
+                        let (x, y) = ((r.0 + r.2) * 0.5, r.3 - 6.0);
+                        if minimized {
+                            canvas.round(
+                                BoxDip(x - 3.0, y - 1.0, x + 3.0, y + 1.0),
+                                1.0,
+                                style.focus,
+                            );
+                        } else {
+                            canvas.dot(x, y, 1.75, style.focus);
+                        }
+                    }
+                    if focus {
+                        canvas.stroke(r.inset(3.0), RADIUS - 3.0, 2.0, style.focus);
+                    }
+                })
             },
         )
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static LIMIT_COPY: Cell<Option<i32>> = const { Cell::new(None) };
+    pub(super) static COPIED: Cell<Option<i32>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+fn limited_lines(id: i32, height: u32) -> u32 {
+    if id == 201
+        && let Some(n) = LIMIT_COPY.take()
+    {
+        return (n as u32).min(height);
+    }
+    height
+}
+
+#[cfg(test)]
+fn observed_lines(scans: u32, height: i32, lines: i32) -> i32 {
+    if scans != height as u32 {
+        COPIED.set(Some(lines));
+    }
+    if SHORT_COPY.replace(false) {
+        lines - 1
+    } else {
+        lines
+    }
 }

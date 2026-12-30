@@ -37,6 +37,15 @@ win::raster::glass_retry_after_failed_background
 win::raster::fallback_requires_complete_child
 win::raster::composition::rejected_hresult_requires_verified_cleanup
 win::glass::nested_draw_preserves_renderer
+win::glass::repeated_button_reuses_only_identical_pixels
+win::glass::short_button_copy_repaints_whole_frame
+win::raster::button_cache_matches_direct_and_respects_clip
+win::raster::cached_partial_write_and_gdi_retry
+win::raster::cached_button_complex_clip_and_moved_origin
+win::raster::glass_background_matches_full_target
+win::raster::glass_background_old_plan_and_failed_fill
+win::raster::gdi_frame_clip_requires_success
+win::raster::glass_second_panel_failure_retries
 win::steps::tests::selected_tile_name
 win::steps::tests::return_to_launch_control
 win::raster::high_contrast_uses_system_ink_and_preserves_dc

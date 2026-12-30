@@ -116,20 +116,37 @@ impl SavedDc {
         }
     }
 
-    fn clip(&self, r: RECT) -> bool {
+    // None is an API error; an empty intersection is a successful no-op.
+    fn clip(&self, r: RECT) -> Option<bool> {
         if !drawable(r) {
-            return false;
+            return None;
         }
         // SAFETY: successful SaveDC on this DC; validated logical RECT, no pointers.
         let kind = unsafe { IntersectClipRect(self.dc, r.left, r.top, r.right, r.bottom) };
-        kind.0 != ERROR && kind != NULLREGION
+        (kind.0 != ERROR).then_some(kind != NULLREGION)
+    }
+
+    fn clip_frames(&self, r: RECT) -> Option<bool> {
+        #[cfg(test)]
+        if refuse_frames(true) {
+            return None;
+        }
+        self.clip(r)
+    }
+
+    fn restore(&mut self) -> bool {
+        // SAFETY: restore only the live level saved on this DC, nested levels first.
+        if self.level != 0 && !unsafe { RestoreDC(self.dc, self.level) }.as_bool() {
+            return false;
+        }
+        self.level = 0;
+        true
     }
 }
 
 impl Drop for SavedDc {
     fn drop(&mut self) {
-        // SAFETY: restore exactly the level saved on this DC. Nested levels drop first.
-        let _ = unsafe { RestoreDC(self.dc, self.level) };
+        self.restore();
     }
 }
 
@@ -208,7 +225,7 @@ fn fill_with(dc: HDC, r: RECT, brush: HBRUSH) -> bool {
     unsafe { FillRect(dc, &raw const r, brush) != 0 }
 }
 
-fn fill(dc: HDC, r: RECT, color: COLORREF) -> bool {
+pub(super) fn fill(dc: HDC, r: RECT, color: COLORREF) -> bool {
     if !drawable(r) {
         return true;
     }
@@ -275,11 +292,13 @@ pub(super) fn background(
     if !drawable(client) {
         return false;
     }
-    let Some(saved) = SavedDc::new(dc) else {
+    let Some(mut saved) = SavedDc::new(dc) else {
         return false;
     };
-    if !saved.clip(client) {
-        return false;
+    match saved.clip(client) {
+        None => return false,
+        Some(false) => return saved.restore(),
+        Some(true) => (),
     }
     let hc = high_contrast();
     // SAFETY: this is an OS-owned system brush, never deleted or selected here.
@@ -288,19 +307,28 @@ pub(super) fn background(
     if !fill_with(dc, client, work_brush) || !fill(dc, system, strip) || !fill(dc, islands, strip) {
         return false;
     }
-    if let Some(frame_dc) = SavedDc::new(dc)
-        && frame_dc.clip(islands)
-    {
-        let edge = if hc { ink_for(hc) } else { SHINE };
-        let face = panel_for(hc);
-        for frame in frames {
-            if !outline(dc, frame, scale.px(10), scale.px(1), edge, face) {
-                return false;
+    if drawable(islands) {
+        let Some(mut frame_dc) = save_frames(dc) else {
+            return false;
+        };
+        let Some(visible) = frame_dc.clip_frames(islands) else {
+            return false;
+        };
+        if visible {
+            let edge = if hc { ink_for(hc) } else { SHINE };
+            let face = panel_for(hc);
+            for frame in frames {
+                if !outline(dc, frame, scale.px(10), scale.px(1), edge, face) {
+                    return false;
+                }
             }
+        }
+        if !frame_dc.restore() {
+            return false;
         }
     }
     if !editing {
-        return true;
+        return saved.restore();
     }
     // A vertical band spans its entire remainder before it is cut. Comparing
     // extents also works if a small client has shortened a grip along its axis.
@@ -323,9 +351,28 @@ pub(super) fn background(
             return false;
         }
     }
-    marker.is_none_or(|r| fill_with(dc, r, brush))
+    marker.is_none_or(|r| fill_with(dc, r, brush)) && saved.restore()
 }
 
+#[cfg(test)]
+thread_local! {pub(super) static REFUSE_FRAMES:std::cell::Cell<(bool,u8)>=const{std::cell::Cell::new((false,0))};}
+#[cfg(test)]
+fn refuse_frames(clip: bool) -> bool {
+    let (at_clip, n) = REFUSE_FRAMES.get();
+    if at_clip == clip && n > 0 {
+        REFUSE_FRAMES.set((clip, n - 1));
+        true
+    } else {
+        false
+    }
+}
+fn save_frames(dc: HDC) -> Option<SavedDc> {
+    #[cfg(test)]
+    if refuse_frames(false) {
+        return None;
+    }
+    SavedDc::new(dc)
+}
 fn paint_grip(dc: HDC, r: RECT, scale: Scale, upright: bool, brush: HBRUSH) -> bool {
     // SAFETY: live DC and brush; the caller checked that the local RECT is drawable.
     if unsafe { FrameRect(dc, &raw const r, brush) } == 0 {
@@ -623,7 +670,7 @@ pub(super) fn button(
     let Some(saved) = save_button(dc, id) else {
         return false;
     };
-    if !saved.clip(r) {
+    if saved.clip(r) != Some(true) {
         return false;
     }
     let hc = high_contrast();

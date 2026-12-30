@@ -324,6 +324,264 @@ fn glass_retry_after_failed_background() {
     app.shutdown();
 }
 #[test]
+fn glass_background_matches_full_target() {
+    // A present, empty drag marker selects the original whole-target path,
+    // but contributes no pixels. Measure real bindings, not plan estimates.
+    let cache = glass::Resources::default();
+    for (w, h, dpi) in [
+        (900, 560, 96),
+        (400, 320, 96),
+        (511, 391, 120),
+        (787, 499, 144),
+        (801, 641, 192),
+        (31, 23, 96),
+    ] {
+        let r = RECT {
+            right: w,
+            bottom: h,
+            ..Default::default()
+        };
+        for system in 0..4 {
+            for islands in 0..4 {
+                let view = crate::model::Settings {
+                    system,
+                    islands,
+                    captions: true,
+                    separate: system % 2 == 0,
+                    ..Default::default()
+                };
+                let editing = islands % 2 == 0;
+                let plan = layout::plan(r, dpi, view, editing);
+                let draw = |marker, partial| {
+                    let s = Surface::new(w + 10, h + 10);
+                    unsafe {
+                        assert!(SetViewportOrgEx(s.dc, 3, 7, None).as_bool());
+                        if partial {
+                            assert_eq!(ExcludeClipRect(s.dc, 8, 7, 17, 19), COMPLEXREGION);
+                        }
+                    }
+                    glass::BOUND_PIXELS.set(0);
+                    assert!(glass::background(
+                        &cache, s.dc, r, &plan, dpi, editing, marker
+                    ));
+                    let mut origin = POINT::default();
+                    unsafe {
+                        assert!(GetViewportOrgEx(s.dc, &mut origin).as_bool());
+                        assert_eq!((origin.x, origin.y), (3, 7));
+                        assert_eq!(PtVisible(s.dc, 10, 9).as_bool(), !partial);
+                    }
+                    (s.rgb(), glass::BOUND_PIXELS.get())
+                };
+                let (expected, full) = draw(Some(RECT::default()), false);
+                assert_eq!(full, i64::from(w * h));
+                let (actual, bound) = draw(None, false);
+                assert!(
+                    expected == actual,
+                    "band pixels changed {w} {dpi} {system}/{islands} at {:?}",
+                    expected.iter().zip(&actual).position(|(a, b)| a != b)
+                );
+                if matches!(dpi, 96 | 192) && w >= 400 {
+                    let work = plan.work;
+                    assert_eq!(
+                        bound,
+                        full - i64::from((work.right - work.left) * (work.bottom - work.top)),
+                        "bound unused workspace"
+                    );
+                } else if dpi == 120 || dpi == 144 {
+                    assert_eq!(bound, full);
+                }
+                if system == 0 && islands == 3 {
+                    let (partial, used) = draw(None, true);
+                    assert_eq!(used, full);
+                    assert!(partial == draw(Some(RECT::default()), true).0);
+                    assert_eq!(
+                        &partial[((16 * (w + 10) + 13) * 4) as usize..][..4],
+                        &[0; 4]
+                    );
+                }
+            }
+        }
+    }
+}
+#[test]
+fn glass_background_old_plan_and_failed_fill() {
+    let client = RECT {
+        right: 640,
+        bottom: 400,
+        ..Default::default()
+    };
+    let old = layout::plan(RECT { left: 4, ..client }, 96, Default::default(), false);
+    let s = Surface::new(640, 400);
+    glass::BOUND_PIXELS.set(0);
+    assert!(glass::background(
+        &glass::Resources::default(),
+        s.dc,
+        client,
+        &old,
+        96,
+        false,
+        None
+    ));
+    assert_eq!(&s.rgb()[..3], &[0xf5, 0xf2, 0xed], "gap after stale plan");
+    assert_eq!(glass::BOUND_PIXELS.get(), 640 * 400);
+    paint::TEST_HC.set(Some(false));
+    for failures in 1..=3 {
+        let app = Host::new(true, Default::default()).unwrap();
+        assert!(app.activate(Role::Desk));
+        let root = app.root(Role::Desk);
+        let first = child(root, 201);
+        assert!(focus(first));
+        let draw = || capture(&app, Role::Desk);
+        let expected = draw();
+        app.desk.glass_requested.set(true);
+        paint::REFUSE_FILL.set(failures);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(draw));
+        assert!(
+            app.desk.glass_failed.get(),
+            "workspace fill failure ignored"
+        );
+        assert_eq!(paint::REFUSE_FILL.get(), 0);
+        if failures == 3 {
+            assert!(result.is_err(), "incomplete background accepted");
+        } else {
+            assert!(result.unwrap() == expected, "fallback background changed");
+        }
+        assert_eq!(unsafe { GetFocus() }, first);
+        assert!(draw() == expected);
+        app.shutdown();
+    }
+}
+#[test]
+fn gdi_frame_clip_requires_success() {
+    paint::TEST_HC.set(Some(false));
+    let app = Host::new(true, Default::default()).unwrap();
+    assert!(app.activate(Role::Desk));
+    let root = app.root(Role::Desk);
+    let first = child(root, 201);
+    assert!(focus(first));
+    let draw = || capture(&app, Role::Desk);
+    let expected = draw();
+    for clip in [false, true] {
+        paint::REFUSE_FRAMES.set((clip, 1));
+        assert!(
+            draw() == expected,
+            "missing frame after GDI fault clip={clip}"
+        );
+        assert_eq!(paint::REFUSE_FRAMES.get(), (clip, 0));
+        paint::REFUSE_FRAMES.set((clip, 2));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(draw)).is_err(),
+            "incomplete frame after repeated fault"
+        );
+        assert_eq!(paint::REFUSE_FRAMES.get(), (clip, 0));
+        assert_eq!(unsafe { GetFocus() }, first);
+        assert!(draw() == expected);
+    }
+    let r = client(root);
+    let plan = layout::plan(r, 96, Default::default(), false);
+    let s = Surface::new(r.right, r.bottom);
+    let w = plan.work;
+    unsafe {
+        assert_ne!(
+            IntersectClipRect(s.dc, w.left, w.top, w.right, w.bottom).0,
+            ERROR
+        );
+        let mut clip = RECT::default();
+        assert_eq!(GetClipBox(s.dc, &mut clip), SIMPLEREGION);
+        assert_eq!(clip, w);
+    }
+    assert!(
+        paint::background(s.dc, r, &plan, 96, false, None),
+        "empty island clip rejected"
+    );
+    assert!(unsafe { PtVisible(s.dc, w.left, w.top) }.as_bool());
+    assert!(!unsafe { PtVisible(s.dc, plan.islands.left, plan.islands.top) }.as_bool());
+    assert_ne!(unsafe { IntersectClipRect(s.dc, 0, 0, 0, 0) }.0, ERROR);
+    assert_eq!(
+        unsafe { GetClipBox(s.dc, &mut RECT::default()) },
+        NULLREGION
+    );
+    assert!(paint::background(s.dc, r, &plan, 96, false, None));
+    app.shutdown();
+}
+
+#[test]
+fn glass_second_panel_failure_retries() {
+    paint::TEST_HC.set(Some(false));
+    let r = RECT {
+        right: 900,
+        bottom: 560,
+        ..Default::default()
+    };
+    let plan = layout::plan(r, 96, Default::default(), false);
+    // Restore the initial mapping once before rendering the two bands.
+    for (fault, n) in [(&glass::REFUSE_END, 2), (&glass::REFUSE_RESTORE, 3)] {
+        let s = Surface::new(920, 580);
+        unsafe {
+            assert!(SetViewportOrgEx(s.dc, 3, 7, None).as_bool());
+            assert_ne!(IntersectClipRect(s.dc, 0, 0, r.right, r.bottom).0, ERROR);
+        }
+        glass::BOUND_PIXELS.set(0);
+        fault.set(n);
+        assert!(
+            !glass::background(
+                &glass::Resources::default(),
+                s.dc,
+                r,
+                &plan,
+                96,
+                false,
+                None
+            ),
+            "second panel failure ignored"
+        );
+        assert_eq!(fault.get(), 0);
+        let w = plan.work;
+        assert_eq!(
+            glass::BOUND_PIXELS.get(),
+            i64::from(r.right * r.bottom - (w.right - w.left) * (w.bottom - w.top))
+        );
+        let mut origin = POINT::default();
+        let mut clip = RECT::default();
+        unsafe {
+            assert!(GetViewportOrgEx(s.dc, &mut origin).as_bool());
+            assert_eq!(
+                (origin.x, origin.y),
+                (3, 7),
+                "lost viewport after panel failure"
+            );
+            assert_eq!(GetClipBox(s.dc, &mut clip), SIMPLEREGION);
+            assert_eq!(clip, r);
+        }
+        let a = plan.system;
+        let i = (((7 + (a.top + a.bottom) / 2) * 920 + 3 + (a.left + a.right) / 2) * 4) as usize;
+        assert_ne!(&s.rgb()[i..i + 3], &[0; 3]);
+        for failures in 0..=2 {
+            let app = Host::new(true, Default::default()).unwrap();
+            assert!(app.activate(Role::Desk));
+            let first = child(app.root(Role::Desk), 201);
+            assert!(focus(first));
+            let draw = || capture(&app, Role::Desk);
+            let expected = draw();
+            app.desk.glass_requested.set(true);
+            fault.set(n);
+            paint::REFUSE_FRAMES.set((true, failures));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(draw));
+            assert_eq!(fault.get(), 0);
+            assert!(app.desk.glass_failed.get());
+            assert_eq!(paint::REFUSE_FRAMES.get(), (true, 0));
+            if failures == 2 {
+                assert!(result.is_err(), "incomplete fallback");
+            } else {
+                assert!(result.unwrap() == expected, "mixed panel frame");
+            }
+            assert_eq!(unsafe { GetFocus() }, first);
+            assert!(draw() == expected);
+            app.shutdown();
+        }
+    }
+}
+#[test]
 fn glass_workspace_and_tile_readback() {
     let pixels = render_frame(false, true);
     let pixel = |x: usize, y: usize| &pixels[(y * 900 + x) * 4..][..3];
@@ -494,6 +752,89 @@ pub(super) fn control_pixels(root: HWND, c: HWND) -> Vec<u8> {
     s.rgb()
 }
 #[test]
+fn button_cache_matches_direct_and_respects_clip() {
+    let cache = glass::Resources::default();
+    let paint = |resources: &glass::Resources,
+                 id,
+                 dpi,
+                 width,
+                 text: &str,
+                 mode,
+                 state,
+                 hot,
+                 selected,
+                 minimized,
+                 partial| {
+        let surface = Surface::new(width + 17, 74);
+        let rect = RECT {
+            right: width,
+            bottom: 52,
+            ..Default::default()
+        };
+        unsafe {
+            assert!(SetViewportOrgEx(surface.dc, 7, 8, None).as_bool());
+            if partial {
+                IntersectClipRect(surface.dc, 9, 6, 51, 35);
+            }
+        }
+        let mut before = RECT::default();
+        unsafe {
+            GetClipBox(surface.dc, &mut before);
+        }
+        assert!(glass::button(
+            resources, surface.dc, rect, dpi, id, mode, text, state, hot, selected, minimized
+        ));
+        let mut after = RECT::default();
+        unsafe {
+            GetClipBox(surface.dc, &mut after);
+        }
+        assert_eq!(before, after);
+        let result = surface.rgb();
+        assert!(result.iter().any(|&v| v != 0));
+        result
+    };
+    for (id, dpi, width, text, mode, state, hot, selected, minimized) in [
+        (218, 96, 124, "Книга", 0, 0, false, false, false),
+        (218, 96, 124, "Книга", 0, 0, true, false, false),
+        (218, 96, 124, "Книга", 0, 0, true, true, false),
+        (218, 96, 124, "Книга", 1, 0, true, true, false),
+        (218, 96, 124, "Текст", 1, 0, true, true, false),
+        (218, 120, 124, "Текст", 1, 0, true, true, false),
+        (218, 120, 125, "Текст", 1, 0, true, true, false),
+        (
+            218,
+            120,
+            125,
+            "Текст",
+            1,
+            ODS_DISABLED.0,
+            false,
+            false,
+            false,
+        ),
+        (220, 144, 144, "Книга", 0, 0, false, false, false),
+        (220, 144, 144, "Книга", 0, 0, false, false, true),
+        (201, 192, 200, "", 0, 0, false, false, false),
+    ] {
+        let draw = |resources: &glass::Resources, clip| {
+            paint(
+                resources, id, dpi, width, text, mode, state, hot, selected, minimized, clip,
+            )
+        };
+        let direct = draw(&glass::Resources::default(), false);
+        for _ in 0..3 {
+            assert!(
+                draw(&cache, false) == direct,
+                "stale button pixels {id} {dpi} {text} {mode} {state} {hot} {selected} {minimized}"
+            );
+        }
+        assert!(
+            draw(&cache, true) == draw(&glass::Resources::default(), true),
+            "partial clip differs"
+        );
+    }
+}
+#[test]
 fn high_contrast_uses_system_ink_and_preserves_dc() {
     let s = Surface::new(120, 44);
     let r = RECT {
@@ -573,6 +914,161 @@ fn frames_include_focus_and_foreground_ink() {
                 .filter(|p| **p == [0xfa, 0xf8, 0xf4, 0])
                 .count()
                 > 80
+        );
+    }
+}
+
+#[test]
+fn cached_partial_write_and_gdi_retry() {
+    paint::TEST_HC.set(Some(false));
+    for rows in [0, 1, 17] {
+        // Check the physical effect on an initially zero private DIB before
+        // testing the integrated fallback, which discards that DIB entirely.
+        let cache = glass::Resources::default();
+        let paint = |s: &Surface| {
+            let rect = RECT {
+                right: 92,
+                bottom: 44,
+                ..Default::default()
+            };
+            glass::button(&cache, s.dc, rect, 96, 201, 0, "", 0, false, false, false)
+        };
+        for _ in 0..2 {
+            assert!(paint(&Surface::new(92, 44)));
+        }
+        let surface = Surface::new(92, 44);
+        glass::LIMIT_COPY.set(Some(rows));
+        assert!(!paint(&surface), "limited copy counted as success");
+        let actual = surface
+            .rgb()
+            .as_chunks::<{ 92 * 4 }>()
+            .0
+            .iter()
+            .filter(|line| line.iter().any(|&v| v != 0))
+            .count();
+        assert_eq!(actual, rows as usize, "wrong number of changed rows");
+        for failures in [1, 2] {
+            let app = Host::new(true, Default::default()).unwrap();
+            assert!(app.activate(Role::Desk));
+            let root = app.root(Role::Desk);
+            let first = child(root, 201);
+            unsafe {
+                SendMessageW(child(root, 203), BM_CLICK, None, None);
+                SetWindowPos(
+                    first,
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+                .unwrap();
+                assert_eq!(GetWindow(root, GW_CHILD).unwrap(), first);
+            }
+            assert!(focus(first) && !shown(child(root, 218)) && client(first).bottom > rows);
+            let draw = || capture(&app, Role::Desk);
+            let gdi = draw();
+            app.desk.glass_requested.set(true);
+            let glass = draw();
+            assert!(glass != gdi && draw() == glass && draw() == glass);
+            verify_backend(&app, true);
+            glass::LIMIT_COPY.set(Some(rows));
+            glass::COPIED.set(None);
+            paint::REFUSE_BUTTON.set(failures);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(draw));
+            assert_eq!(
+                glass::COPIED.get(),
+                Some(rows),
+                "actual row count not observed"
+            );
+            assert!(
+                app.desk.glass_failed.get(),
+                "short button transfer accepted"
+            );
+            assert_eq!(paint::REFUSE_BUTTON.get(), 0);
+            if failures == 1 {
+                assert!(
+                    result.expect("cached transfer lost GDI retry") == gdi,
+                    "partial pixels survived fallback"
+                );
+            } else {
+                assert!(
+                    result.is_err(),
+                    "incomplete GDI exposed after cache failure"
+                );
+            }
+            assert_eq!(unsafe { GetFocus() }, first);
+            assert!(draw() == gdi);
+            verify_backend(&app, false);
+            app.shutdown();
+        }
+    }
+}
+
+#[test]
+fn cached_button_complex_clip_and_moved_origin() {
+    let cache = glass::Resources::default();
+    let rect = RECT {
+        right: 112,
+        bottom: 44,
+        ..Default::default()
+    };
+    let draw = |resources: &glass::Resources, x, y, selected, clipped| {
+        let surface = Surface::new(172, 92);
+        unsafe {
+            assert!(SetViewportOrgEx(surface.dc, x, y, None).as_bool());
+            IntersectClipRect(surface.dc, 0, 0, 112, 44);
+            if clipped {
+                assert_eq!(ExcludeClipRect(surface.dc, 33, 5, 76, 35), COMPLEXREGION);
+            }
+        }
+        assert!(glass::button(
+            resources,
+            surface.dc,
+            rect,
+            96,
+            218,
+            0,
+            "Книга",
+            0,
+            false,
+            selected,
+            false
+        ));
+        let mut origin = POINT::default();
+        unsafe {
+            assert!(GetViewportOrgEx(surface.dc, &mut origin).as_bool());
+            assert_eq!((origin.x, origin.y), (x, y));
+            assert_eq!(PtVisible(surface.dc, 45, 20).as_bool(), !clipped);
+        }
+        let image = surface.rgb();
+        for (i, p) in image.as_chunks::<4>().0.iter().enumerate() {
+            let (dx, dy) = (i as i32 % 172 - x, i as i32 / 172 - y);
+            let inside = (0..112).contains(&dx)
+                && (0..44).contains(&dy)
+                && !(clipped && (33..76).contains(&dx) && (5..35).contains(&dy));
+            assert_eq!(*p != [0; 4], inside, "clip leaked at {dx},{dy}");
+        }
+        image
+    };
+    for (x, y, selected, clip) in [
+        (0, 0, false, false),
+        (0, 0, false, false),
+        (4, 9, false, false),
+        (11, 7, true, true),
+        (35, 20, false, false),
+        (7, 1, true, false),
+        (5, 5, true, false),
+        (9, 10, true, false),
+        (12, 32, false, true),
+        (13, 14, true, false),
+        (1, 3, false, false),
+    ] {
+        assert!(
+            draw(&cache, x, y, selected, clip)
+                == draw(&glass::Resources::default(), x, y, selected, clip),
+            "wrong pixels after complex clip or origin change"
         );
     }
 }
