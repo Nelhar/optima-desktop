@@ -206,7 +206,9 @@ def summarize(runner, rows, case, comparison, valid_environment):
         require(len(pairs) == 12, 'Expected 12 planned pairs in every order')
         complete = Counter()
         for pair in pairs.values():
-            require([r['position'] for r in pair] == [1, 2], 'Missing or duplicate pair slot')
+            # Completeness is independent of arrival order. The shared runner
+            # validates both positions and restores plan order before pairing.
+            require(len(pair) == 2, 'Missing or duplicate pair slot')
             both_ok = all(r['status'] == 'ok' for r in pair)
             complete['frames'] += both_ok
             eligible = {key for key in METRICS if both_ok and valid_environment

@@ -11,8 +11,9 @@ use windows::{
 pub(super) const SEARCH: i32 = 225;
 pub(super) const QUERY: i32 = 226;
 pub(super) const RESULTS: i32 = 227;
+pub(super) const WM_REFRESH_SEARCH: u32 = WM_APP + 0x304;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
     Document(Role, Option<u64>),
     Setting(i32),
@@ -24,17 +25,28 @@ pub(super) struct Search {
     pub(super) busy: Cell<bool>,
     revision: Cell<u64>,
     rows: RefCell<Vec<Target>>,
-    pressed: Cell<Option<usize>>,
+    pressed: Cell<Option<(usize, Target)>>,
+    gesture: Cell<u64>,
+    dirty: Cell<bool>,
+    posted: Cell<bool>,
 }
 
 impl Search {
+    fn target(&self, index: usize) -> Option<Target> {
+        // Release the borrow before the next synchronous window message.
+        self.rows.borrow().get(index).copied()
+    }
+
     pub(super) fn cancel_click(&self) {
+        self.gesture.set(self.gesture.get().wrapping_add(1));
         self.pressed.take();
     }
 
     pub(super) fn reset(&self) {
         self.open.set(false);
         self.busy.set(false);
+        self.dirty.set(false);
+        self.posted.set(false);
         self.cancel_click();
         self.rows.borrow_mut().clear();
     }
@@ -141,6 +153,7 @@ impl Desk {
     }
 
     pub(super) fn layout_search(&self, token: (HWND, u64)) -> bool {
+        self.search.cancel_click();
         let p = self.plan.borrow().work;
         let dip = |n| px(n, self.dpi.get());
         let w = (p.right - p.left - dip(16)).min(dip(480));
@@ -159,7 +172,7 @@ impl Desk {
             right,
             bottom,
         };
-        for id in TILE_RECEIPT..=SPACES {
+        for id in CHECK_RECEIPT..=SPACES {
             if !self.ready_for(token) {
                 return false;
             }
@@ -244,6 +257,7 @@ impl Desk {
             send(list, LB_RESETCONTENT, 0, 0);
         }
         if self.ready_for(token) {
+            self.search.dirty.set(false);
             set_text(self.control(SEARCH), "Поиск");
             self.preview();
             if restore && self.ready_for(token) && self.available(SEARCH) {
@@ -253,11 +267,54 @@ impl Desk {
     }
 
     pub(super) fn filter_search(&self, host: &Host) {
-        if !self.search.open.get() || self.search.busy.replace(true) {
+        let s = &self.search;
+        if !s.open.get() {
+            // While opening settings the edit is hidden, not discarded. An
+            // EN_CHANGE here still matters if placement fails and we roll back.
+            s.dirty.set(s.busy.get());
+            return;
+        }
+        // EN_CHANGE may be nested inside a synchronous LISTBOX call. It must
+        // invalidate the gesture even when the current projection is locked.
+        s.cancel_click();
+        s.dirty.set(true);
+        if s.busy.replace(true) {
             return;
         }
         let token = self.token();
-        self.search.cancel_click();
+        for _ in 0..2 {
+            s.dirty.set(false);
+            self.fill_results(host, token);
+            if !self.ready_for(token) {
+                return;
+            }
+            if !s.open.get() || !s.dirty.get() {
+                s.busy.set(false);
+                return;
+            }
+        }
+        // Do not recurse or activate stale rows if edits keep arriving.
+        s.rows.borrow_mut().clear();
+        if !s.posted.get() {
+            // SAFETY: private wake-up on our live desk, no pointers or saved query.
+            let posted =
+                unsafe { PostMessageW(Some(token.0), WM_REFRESH_SEARCH, WPARAM(0), LPARAM(0)) }
+                    .is_ok();
+            s.posted.set(posted);
+            if !posted {
+                self.status("Не удалось обновить поиск. Измените запрос.");
+            }
+        }
+        s.busy.set(false);
+    }
+
+    pub(super) fn resume_search(&self, host: &Host) {
+        if self.search.posted.replace(false) && self.search.dirty.get() {
+            self.filter_search(host);
+        }
+    }
+
+    fn fill_results(&self, host: &Host, token: (HWND, u64)) {
         self.search.rows.borrow_mut().clear();
         let list = self.control(RESULTS);
         let query = get_text(self.control(QUERY));
@@ -273,7 +330,6 @@ impl Desk {
             if send(list, LB_ADDSTRING, 0, title.as_ptr() as isize).0 != rows.len() as isize {
                 send(list, LB_RESETCONTENT, 0, 0);
                 self.status("Не удалось показать список.");
-                self.search.busy.set(false);
                 return;
             }
             rows.push(target);
@@ -281,20 +337,37 @@ impl Desk {
         if !rows.is_empty() {
             send(list, LB_SETCURSEL, 0, 0);
         }
-        if self.ready_for(token) {
+        if self.ready_for(token) && !self.search.dirty.get() {
             self.search.revision.set(revision);
             self.search.rows.replace(rows);
             self.status(self.search.hint());
-            self.search.busy.set(false);
         }
+    }
+
+    fn finish_search_action(&self, host: &Host, token: (HWND, u64)) {
+        if self.ready_for(token) {
+            self.search.busy.set(false);
+            if self.search.dirty.get() {
+                self.filter_search(host);
+            }
+        }
+    }
+
+    fn select_result(&self, host: &Host, list: HWND, index: usize) -> bool {
+        let token = self.token();
+        self.search.busy.set(true);
+        let selected = send(list, LB_SETCURSEL, index, 0).0;
+        self.finish_search_action(host, token);
+        self.ready_for(token) && selected == index as isize
     }
 
     fn open_hit(&self, host: &Host, index: usize) {
         let token = self.token();
-        let Some(target) = self.search.rows.borrow().get(index).copied() else {
+        let Some(target) = self.search.target(index) else {
             return;
         };
         if !self.search.open.get()
+            || self.search.dirty.get()
             || !self.layout_ok.get()
             || self.placing.get()
             || self.publishing.get()
@@ -350,9 +423,7 @@ impl Desk {
                 }
             }
         }
-        if self.token() == token {
-            self.search.busy.set(false);
-        }
+        self.finish_search_action(host, token);
     }
 
     pub(super) fn search_key(&self, host: &Host, c: HWND, msg: &MSG) -> Option<bool> {
@@ -392,20 +463,26 @@ impl Desk {
         if !matches!(id, QUERY | RESULTS) {
             return None;
         }
+        if k != VK_RETURN.0 && k != VK_DOWN.0 && k != VK_UP.0 {
+            return Some(false);
+        }
+        self.search.cancel_click();
+        let gesture = self.search.gesture.get();
         let list = self.control(RESULTS);
         let selected = send(list, LB_GETCURSEL, 0, 0).0;
+        if self.search.dirty.get() || self.search.gesture.get() != gesture || focused() != c {
+            return Some(true);
+        }
         if k == VK_RETURN.0 {
             if !repeated(msg.lParam) && selected >= 0 {
                 self.open_hit(host, selected as usize);
             }
-        } else if k == VK_DOWN.0 || k == VK_UP.0 {
+        } else {
             let n = self.search.rows.borrow().len() as isize;
             if n > 0 {
                 let next = (selected + if k == VK_DOWN.0 { 1 } else { -1 }).clamp(0, n - 1);
-                send(list, LB_SETCURSEL, next as usize, 0);
+                self.select_result(host, list, next as usize);
             }
-        } else {
-            return Some(false);
         }
         Some(true)
     }
@@ -417,23 +494,43 @@ impl Desk {
         msg: u32,
         lp: LPARAM,
     ) -> Option<LRESULT> {
-        if matches!(msg, WM_CANCELMODE | WM_KILLFOCUS | WM_CAPTURECHANGED) {
-            self.search.cancel_click();
+        let s = &self.search;
+        if matches!(
+            msg,
+            WM_CANCELMODE
+                | WM_KILLFOCUS
+                | WM_CAPTURECHANGED
+                | WM_MOUSEWHEEL
+                | WM_VSCROLL
+                | WM_RBUTTONDOWN
+        ) {
+            s.cancel_click();
         }
         if !matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK) {
             return None;
         }
-        if !self.search.open.get() || !self.available(RESULTS) || self.search.busy.get() {
-            return Some(LRESULT(0));
-        }
-        let prior = self.search.pressed.take();
-        if let Some(i) = list_hit(list, lp).filter(|&i| i < self.search.rows.borrow().len()) {
+        let prior = s.pressed.take();
+        s.cancel_click();
+        let gesture = s.gesture.get();
+        if s.open.get()
+            && !s.busy.get()
+            && !s.dirty.get()
+            && self.layout_ok.get()
+            && self.available(RESULTS)
+            && let Some(i) = list_hit(list, lp)
+            && s.gesture.get() == gesture
+            && let Some(target) = s.target(i)
+        {
             if msg == WM_LBUTTONDOWN {
-                if focus(list) {
-                    send(list, LB_SETCURSEL, i, 0);
-                    self.search.pressed.set(Some(i));
+                if focus(list)
+                    && s.gesture.get() == gesture
+                    && self.select_result(host, list, i)
+                    && s.gesture.get() == gesture
+                    && focused() == list
+                {
+                    s.pressed.set(Some((i, target)));
                 }
-            } else if msg == WM_LBUTTONUP && prior == Some(i) && focused() == list {
+            } else if msg == WM_LBUTTONUP && prior == Some((i, target)) && focused() == list {
                 self.open_hit(host, i);
             }
         }

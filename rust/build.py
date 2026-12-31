@@ -92,6 +92,21 @@ win::workspace_tests::notice_tests::review_notice_rejects_replacement_book_and_s
 win::workspace_tests::notices_history_quiet_and_removal
 win::workspace_tests::notices_cancel_and_refresh_invalidate_click
 win::workspace_tests::notices_reject_failed_and_unchanged_settings
+win::workspace_tests::notice_tests::astra_search_cancel_in_selection_parent
+win::workspace_tests::notice_tests::astra_search_cancel_in_selection_list
+win::workspace_tests::notice_tests::astra_search_change_under_mouse_does_not_redirect
+win::workspace_tests::notice_tests::astra_search_change_during_rebuild_keeps_latest_query
+win::workspace_tests::notice_tests::search_changed_while_hiding_recovers_latest_results
+win::workspace_tests::notice_tests::astra_search_late_failure_hides_shortcut_flags
+win::workspace_tests::notice_tests::astra_search_return_from_book_empty_results
+win::workspace_tests::notice_tests::return_from_book_preserves_open_center
+win::workspace_tests::notice_tests::search_reentry_during_keyboard_selection
+win::workspace_tests::notice_tests::search_reentry_during_enter_requires_new_action
+win::workspace_tests::notice_tests::search_repeated_changes_defer_and_invalidate
+win::workspace_tests::notice_tests::search_during_close_rebuild
+win::workspace_tests::notice_tests::search_during_close_selection
+win::workspace_tests::notice_tests::search_split_click_on_background_is_inert
+win::workspace_tests::notice_tests::search_setting_retries_one_refusal
 win::workspace_tests::search_closed_receipt_by_name
 win::workspace_tests::search_keyboard_settings_and_cancel
 win::workspace_tests::search_mouse_and_stale_result
@@ -129,8 +144,19 @@ def verify_tests(text):
     missing = [name for name in REQUIRED if passed.count(name) != 1]
     if missing:
         raise SystemExit('Missing or duplicated mandatory test: ' + ', '.join(missing))
-    reports = re.findall(r'^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;', text, re.M)
-    if sum(map(int, reports)) != len(passed) or len(passed) != len(set(passed)):
+    # Check every suite, even one contributing no successful test names.
+    summary = re.compile(r'test result: ok\. ([0-9]+) passed; 0 failed; 0 ignored; '
+                         r'0 measured; 0 filtered out;(?: finished in [0-9.]+s)?')
+    pending = 0
+    for line in text.splitlines():
+        if line.startswith('test result:'):
+            match = summary.fullmatch(line)
+            if not match or int(match[1]) != pending:
+                raise SystemExit('Unexpected test suite: ' + line)
+            pending = 0
+        elif re.fullmatch(r'test \S+ \.\.\. ok', line):
+            pending += 1
+    if pending or len(passed) != len(set(passed)):
         raise SystemExit('Unexpected test totals, duplicates or skipped tests')
     print(f'Verified {len(passed)} individual tests; mandatory: {len(REQUIRED)}')
 
@@ -238,11 +264,13 @@ def main():
         cmd[1:1] = ['--frozen','--offline','--features','hidden-checks']
     with log.open('xb') as f:
         result = subprocess.run([checked(rust / 'cargo.exe'), *cmd],cwd=root,env=env,stdout=f,stderr=subprocess.STDOUT,timeout=240)
-    print(log.read_text(encoding='utf-8',errors='replace')[:10000])
+    output = log.read_text(encoding='utf-8',errors='replace')
+    # Negative controls check the specific diagnostic, often after all test names.
+    print(output if args.mode == 'test' else output[:10000])
     if result.returncode:
         raise SystemExit(result.returncode)
     if args.mode == 'test':
-        verify_tests(log.read_text(encoding='utf-8',errors='replace'))
+        verify_tests(output)
     if args.mode == 'release':
         for exe in sorted((folder / 'out/release').glob('*.exe')):
             data = checked(exe).read_bytes()

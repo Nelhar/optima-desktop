@@ -529,3 +529,433 @@ fn review_notice_rejects_replacement_book_and_stays_unread() {
         assert_unread(h, "1");
     });
 }
+
+// Native 13.1: neighbouring focus and keyboard cases.
+#[test]
+fn return_from_book_preserves_open_center() {
+    with_desk(|a, h| {
+        for populated in [false, true] {
+            if populated {
+                a.desk.notify_review(a.entry(Book).unwrap().epoch, 1);
+            }
+            click(h, NOTICE_BUTTON);
+            let expected = available(h, if populated { NOTICE_LIST } else { 230 });
+            assert_eq!(own_focus(a), expected);
+            assert!(a.activate(Book));
+            assert_eq!(desk_from(a, Book), h);
+            let before = a.activations.get();
+            assert_eq!(own_focus(a), expected, "lost center on return");
+            assert_eq!(
+                send(child(h, NOTICE_LIST), LB_GETCOUNT, 0, 0),
+                isize::from(populated)
+            );
+            press(a, VK_ESCAPE);
+            assert_eq!(own_focus(a), available(h, NOTICE_BUTTON));
+            assert_eq!(a.activations.get(), before);
+        }
+        assert!(a.activate(Book));
+        assert_eq!(desk_from(a, Book), h);
+        assert_eq!(own_focus(a), available(h, 202));
+    });
+}
+
+#[test]
+fn search_reentry_during_keyboard_selection() {
+    with_desk(|a, h| {
+        click(h, 225);
+        type_query(a, h, "окно");
+        let edit = available(h, 226);
+        let list = available(h, 227);
+        assert_eq!(send(list, LB_GETCOUNT, 0, 0), 2);
+        send(edit, EM_SETSEL, 0, -1);
+        inject(list, LB_SETCURSEL, edit, WM_CLEAR, 0, || press(a, VK_DOWN));
+        assert_eq!(get_text(edit), "");
+        assert!(send(list, LB_GETCOUNT, 0, 0) > 2);
+        assert_eq!(
+            send(list, LB_GETCURSEL, 0, 0),
+            0,
+            "stale arrow moved selection"
+        );
+        press(a, VK_RETURN);
+        assert_eq!(a.active(), Some(Receipt));
+    });
+}
+
+#[test]
+fn search_reentry_during_enter_requires_new_action() {
+    with_desk(|a, h| {
+        let (edit, list) = astra_selected_query(a, h);
+        let before = a.activations.get();
+        inject(list, LB_GETCURSEL, edit, WM_CLEAR, 0, || {
+            press(a, VK_RETURN)
+        });
+        assert_eq!(
+            a.activations.get(),
+            before,
+            "stale enter opened a different result"
+        );
+        assert_eq!(get_text(edit), "");
+        assert!(result_text(h, 0).starts_with("Квитанция"));
+        press(a, VK_RETURN);
+        assert_eq!(a.active(), Some(Receipt));
+    });
+}
+
+#[test]
+fn search_repeated_changes_defer_and_invalidate() {
+    // Two edits from the real EDIT while LISTBOX is being filled. Stop generating
+    // them before dispatching the deferred update, and don't pump unrelated HWNDs.
+    thread_local! {
+        static OLD: Cell<WNDPROC>=const{Cell::new(None)};
+        static INPUT: Cell<HWND>=const{Cell::new(HWND(std::ptr::null_mut()))};
+        static COUNT: Cell<usize>=const{Cell::new(0)};
+    }
+    unsafe extern "system" fn hook(c: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if msg == LB_RESETCONTENT
+            && let Some(ch) = ['и', 'г'].get(COUNT.get())
+        {
+            COUNT.set(COUNT.get() + 1);
+            unsafe {
+                SendMessageW(
+                    INPUT.get(),
+                    WM_CHAR,
+                    Some(WPARAM(*ch as usize)),
+                    Some(LPARAM(1)),
+                )
+            };
+        }
+        unsafe { CallWindowProcW(OLD.get(), c, msg, w, l) }
+    }
+    with_desk(|a, h| {
+        click(h, 225);
+        let list = available(h, 227);
+        let edit = available(h, 226);
+        INPUT.set(edit);
+        COUNT.set(0);
+        let proc = hook as *const () as isize;
+        let old = unsafe { SetWindowLongPtrW(list, GWLP_WNDPROC, proc) };
+        assert_ne!(old, 0);
+        OLD.set(unsafe { std::mem::transmute::<isize, WNDPROC>(old) });
+        type_query(a, h, " ");
+        assert_eq!(unsafe { SetWindowLongPtrW(list, GWLP_WNDPROC, old) }, proc);
+        OLD.set(None);
+        assert_eq!(get_text(edit), " иг", "repeated changes were lost");
+        let before = a.activations.get();
+        press(a, VK_RETURN);
+        assert_eq!(a.activations.get(), before, "opened pending results");
+        let mut m = MSG::default();
+        let refresh = WM_APP + 0x304;
+        assert!(unsafe { PeekMessageW(&mut m, Some(h), refresh, refresh, PM_REMOVE) }.as_bool());
+        assert_eq!(m.hwnd, h);
+        a.dispatch(&m);
+        assert_eq!(
+            send(list, LB_GETCOUNT, 0, 0),
+            1,
+            "deferred results not current"
+        );
+        assert!(result_text(h, 0).starts_with("Книга"));
+        press(a, VK_RETURN);
+        assert_eq!(a.active(), Some(Book));
+        assert_eq!(a.activations.get(), before + 1);
+    });
+}
+
+// Astra, Native 13. Reuse this module's one-shot hook and hidden windows only.
+fn astra_search_nested_cancel(parent: bool) {
+    with_desk(|a, h| {
+        click(h, 225);
+        type_query(a, h, "книга");
+        let list = available(h, 227);
+        let before = a.activations.get();
+        let receiver = if parent { h } else { list };
+        inject(list, LB_SETCURSEL, receiver, WM_CANCELMODE, 0, || {
+            queue(a, list, WM_LBUTTONDOWN, 1, INSIDE)
+        });
+        assert_eq!(own_focus(a), list);
+        queue(a, list, WM_LBUTTONUP, 0, INSIDE);
+        assert_eq!(a.activations.get(), before, "cancelled search click acted");
+        assert_eq!(a.active(), Some(Desk));
+        assert_eq!(get_text(available(h, 226)), "книга");
+        mouse(a, list, WM_LBUTTONDOWN, WM_LBUTTONUP, 1);
+        assert_eq!(a.activations.get(), before + 1);
+        assert_eq!(a.active(), Some(Book));
+    });
+}
+
+#[test]
+fn astra_search_cancel_in_selection_parent() {
+    astra_search_nested_cancel(true);
+}
+
+#[test]
+fn astra_search_cancel_in_selection_list() {
+    astra_search_nested_cancel(false);
+}
+
+fn astra_selected_query(a: &Host, h: HWND) -> (HWND, HWND) {
+    click(h, 225);
+    type_query(a, h, "книга");
+    let edit = available(h, 226);
+    let list = available(h, 227);
+    assert_eq!(send(list, LB_GETCOUNT, 0, 0), 1);
+    assert!(result_text(h, 0).starts_with("Книга"));
+    send(edit, EM_SETSEL, 0, -1);
+    (edit, list)
+}
+
+#[test]
+fn astra_search_change_under_mouse_does_not_redirect() {
+    with_desk(|a, h| {
+        let (edit, list) = astra_selected_query(a, h);
+        let before = a.activations.get();
+        // Clear only the selected query. No clipboard access.
+        inject(list, LB_SETCURSEL, edit, WM_CLEAR, 0, || {
+            queue(a, list, WM_LBUTTONDOWN, 1, INSIDE)
+        });
+        assert_eq!(get_text(edit), "", "fixture: query did not change");
+        assert!(
+            result_text(h, 0).starts_with("Квитанция"),
+            "fixture: row did not change"
+        );
+        queue(a, list, WM_LBUTTONUP, 0, INSIDE);
+        assert_eq!(a.activations.get(), before, "release followed another row");
+        assert_eq!(a.active(), Some(Desk));
+        mouse(a, list, WM_LBUTTONDOWN, WM_LBUTTONUP, 1);
+        assert_eq!(a.active(), Some(Receipt));
+        assert_eq!(a.activations.get(), before + 1);
+    });
+}
+
+#[test]
+fn astra_search_change_during_rebuild_keeps_latest_query() {
+    with_desk(|a, h| {
+        let (edit, list) = astra_selected_query(a, h);
+        let before = a.activations.get();
+        // Trigger the normal filter path. The second change comes from the EDIT.
+        inject(list, LB_RESETCONTENT, edit, WM_CLEAR, 0, || {
+            send(
+                h,
+                WM_COMMAND,
+                226 | ((EN_CHANGE as usize) << 16),
+                edit.0 as isize,
+            );
+        });
+        assert_eq!(
+            get_text(edit),
+            "",
+            "fixture: nested change was not delivered"
+        );
+        assert_eq!(a.activations.get(), before);
+        assert!(
+            send(list, LB_GETCOUNT, 0, 0) > 1,
+            "old query is still active"
+        );
+        assert!(result_text(h, 0).starts_with("Квитанция"));
+        press(a, VK_RETURN);
+        assert_eq!(a.active(), Some(Receipt));
+        assert_eq!(a.activations.get(), before + 1);
+    });
+}
+
+#[test]
+fn search_changed_while_hiding_recovers_latest_results() {
+    with_desk(|a, h| {
+        click(h, 225);
+        type_query(a, h, "подписи");
+        let edit = available(h, 226);
+        let list = available(h, 227);
+        send(edit, EM_SETSEL, 0, -1);
+        inject(list, WM_SHOWWINDOW, edit, WM_CLEAR, 0, || {
+            parity::refuse(child(h, 201), 2, || press(a, VK_RETURN));
+        });
+        assert_eq!(get_text(available(h, 226)), "");
+        assert_eq!(own_focus(a), edit);
+        assert!(
+            result_text(h, 0).starts_with("Квитанция"),
+            "stale search after rollback"
+        );
+        press(a, VK_RETURN);
+        assert_eq!(a.active(), Some(Receipt));
+    });
+}
+
+#[test]
+fn astra_search_late_failure_hides_shortcut_flags() {
+    with_desk(|a, h| {
+        let writes = watch_writes(a, true);
+        let saved = a.desk.saved();
+        click(h, 225);
+        type_query(a, h, "подписи");
+        let input = available(h, 226);
+        assert!(FLAGS.iter().all(|&id| !shown(child(h, id))));
+        let failures = parity::refused_count(child(h, 201), 2, || press(a, VK_RETURN));
+        assert_eq!(failures, 2, "placement did not consume both refusals");
+        assert_eq!(get_text(available(h, 226)), "подписи");
+        assert_eq!(own_focus(a), input);
+        assert_eq!(a.desk.saved(), saved);
+        assert_eq!(writes.get(), 0);
+        for id in (205..=212).chain(FLAGS) {
+            assert!(!shown(child(h, id)), "editor leaked into search: {id}");
+        }
+        press(a, VK_RETURN);
+        assert_eq!(own_focus(a), available(h, 208));
+        assert_eq!(writes.get(), 0);
+    });
+}
+
+#[test]
+fn astra_search_return_from_book_empty_results() {
+    with_desk(|a, h| {
+        click(h, 225);
+        type_query(a, h, "нет совпадений");
+        assert!(a.activate(Book));
+        assert_eq!(desk_from(a, Book), h);
+        assert_eq!(get_text(available(h, 226)), "нет совпадений");
+        assert_eq!(send(available(h, 227), LB_GETCOUNT, 0, 0), 0);
+        let before = a.activations.get();
+        let after_return = own_focus(a);
+        press(a, VK_RETURN);
+        assert_eq!(
+            a.activations.get(),
+            before,
+            "Enter opened a document with no hits"
+        );
+        assert_eq!(a.active(), Some(Desk));
+        assert_eq!(
+            after_return,
+            available(h, 226),
+            "expected search edit focus"
+        );
+        press(a, VK_ESCAPE);
+        assert_eq!(own_focus(a), available(h, 225));
+    });
+}
+
+#[test]
+fn search_setting_retries_one_refusal() {
+    with_desk(|a, h| {
+        let writes = watch_writes(a, true);
+        click(h, 225);
+        type_query(a, h, "подписи");
+        let failures = parity::refused_count(child(h, 201), 1, || press(a, VK_RETURN));
+        assert_eq!(failures, 1);
+        assert!(!shown(child(h, 226)), "single refusal lost retry");
+        assert_eq!(own_focus(a), available(h, 208));
+        assert_eq!(writes.get(), 0);
+    });
+}
+
+#[test]
+fn search_split_click_on_background_is_inert() {
+    with_desk(|a, h| {
+        let (_, list) = astra_selected_query(a, h);
+        let before = a.activations.get();
+        queue(a, list, WM_LBUTTONDOWN, 1, INSIDE);
+        queue(a, h, WM_LBUTTONUP, 0, INSIDE);
+        assert_eq!(a.activations.get(), before);
+        // A second DOWN on the background could mask a lost outside UP.
+        // Probe the old press immediately, before starting the reverse gesture.
+        queue(a, list, WM_LBUTTONUP, 0, INSIDE);
+        assert_eq!(a.activations.get(), before, "split click opened document");
+        assert_eq!(own_focus(a), list);
+        queue(a, h, WM_LBUTTONDOWN, 1, INSIDE);
+        queue(a, list, WM_LBUTTONUP, 0, INSIDE);
+        assert_eq!(a.activations.get(), before, "reverse drag opened document");
+        // Test the synchronous root handler and the queue route separately:
+        // neither path should need the other to cancel an unfinished gesture.
+        queue(a, list, WM_LBUTTONDOWN, 1, INSIDE);
+        send(h, WM_LBUTTONUP, 0, INSIDE);
+        queue(a, list, WM_LBUTTONUP, 0, INSIDE);
+        assert_eq!(a.activations.get(), before, "root release left press armed");
+        queue(a, list, WM_LBUTTONDOWN, 1, INSIDE);
+        queue(a, available(h, 225), WM_LBUTTONUP, 0, INSIDE);
+        queue(a, list, WM_LBUTTONUP, 0, INSIDE);
+        assert_eq!(
+            a.activations.get(),
+            before,
+            "queued release left press armed"
+        );
+        // A new outside DOWN also cancels a press whose UP never arrived.
+        queue(a, list, WM_LBUTTONDOWN, 1, INSIDE);
+        queue(a, h, WM_LBUTTONDOWN, 1, INSIDE);
+        queue(a, list, WM_LBUTTONUP, 0, INSIDE);
+        assert_eq!(a.activations.get(), before, "outside down left press armed");
+        assert_eq!(a.active(), Some(Desk));
+        mouse(a, list, WM_LBUTTONDOWN, WM_LBUTTONUP, 1);
+        assert_eq!(a.active(), Some(Book));
+        assert_eq!(a.activations.get(), before + 1);
+    });
+}
+
+// The outer list message closes the book. Before the book EDIT reports its
+// modified flag, change the query. The two hooks have separate predecessors.
+fn search_during_close(trigger: u32) {
+    thread_local! {
+        static PREV: Cell<WNDPROC> = const { Cell::new(None) };
+        static QUERY_EDIT: Cell<Option<HWND>> = const { Cell::new(None) };
+    }
+    unsafe extern "system" fn hook(c: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if msg == EM_GETMODIFY
+            && let Some(edit) = QUERY_EDIT.take()
+        {
+            unsafe { SendMessageW(edit, WM_CLEAR, None, None) };
+        }
+        unsafe { CallWindowProcW(PREV.get(), c, msg, w, l) }
+    }
+    with_desk(|a, h| {
+        let book = hidden_root(a, Book);
+        let b = child(book, 105);
+        send(b, WM_CHAR, 'Z' as usize, 1);
+        assert_ne!(send(b, EM_GETMODIFY, 0, 0), 0);
+        let text = get_text(b);
+        a.confirm.set(false);
+        let (edit, list) = astra_selected_query(a, h);
+        let before = a.activations.get();
+        let proc = hook as *const () as isize;
+        let old = unsafe { SetWindowLongPtrW(b, GWLP_WNDPROC, proc) };
+        assert_ne!(old, 0);
+        PREV.set(unsafe { std::mem::transmute::<isize, WNDPROC>(old) });
+        QUERY_EDIT.set(Some(edit));
+        inject(list, trigger, book, WM_CLOSE, 0, || {
+            if trigger == LB_RESETCONTENT {
+                send(
+                    h,
+                    WM_COMMAND,
+                    226 | ((EN_CHANGE as usize) << 16),
+                    edit.0 as isize,
+                );
+            } else {
+                queue(a, list, WM_LBUTTONDOWN, 1, INSIDE);
+            }
+        });
+        assert_eq!(unsafe { SetWindowLongPtrW(b, GWLP_WNDPROC, old) }, proc);
+        PREV.set(None);
+        assert!(QUERY_EDIT.take().is_none());
+        assert_eq!(hidden_root(a, Book), book);
+        assert_eq!(get_text(b), text);
+        assert_ne!(send(b, EM_GETMODIFY, 0, 0), 0);
+        assert_eq!(get_text(edit), "");
+        if trigger == LB_SETCURSEL {
+            queue(a, list, WM_LBUTTONUP, 0, INSIDE);
+        }
+        assert_eq!(a.activations.get(), before, "closing redirected release");
+        assert_eq!(a.active(), Some(Desk));
+        assert!(
+            result_text(h, 0).starts_with("Квитанция"),
+            "closing swallowed query"
+        );
+        mouse(a, list, WM_LBUTTONDOWN, WM_LBUTTONUP, 1);
+        assert_eq!(a.active(), Some(Receipt));
+        assert_eq!(a.activations.get(), before + 1);
+    });
+}
+
+#[test]
+fn search_during_close_rebuild() {
+    search_during_close(LB_RESETCONTENT);
+}
+
+#[test]
+fn search_during_close_selection() {
+    search_during_close(LB_SETCURSEL);
+}

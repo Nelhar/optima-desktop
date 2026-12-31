@@ -757,6 +757,12 @@ impl Host {
         choice
     }
     pub fn route(&self, msg: &MSG) -> bool {
+        if matches!(
+            msg.message,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP
+        ) {
+            self.desk.outside_search_edge(msg.hwnd);
+        }
         // Native BN_CLICKED is synchronous. A posted permission notification
         // cannot establish user consent, even if its control is still alive.
         if msg.message == WM_COMMAND
@@ -878,10 +884,12 @@ impl Host {
             WM_CLOSE => {
                 self.close(e);
             }
-            // Ignore remote clicks, not EDIT notifications which invalidate consent.
+            // A close confirmation blocks commands, not invalidation of the
+            // live Desk query. Check both the notification and its source HWND.
             WM_COMMAND
-                if self.closing.get()
-                    || !e.ready.get()
+                if !e.ready.get()
+                    || (self.closing.get()
+                        && !(e.role == Desk && self.desk.query_changed(wp, lp)))
                     || (!self.here(e) && (wp.0 >> 16) & 0xffff == 0) => {}
             _ => {
                 return match &e.doc {

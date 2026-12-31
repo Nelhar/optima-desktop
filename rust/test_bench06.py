@@ -27,14 +27,14 @@ class Trace07(unittest.TestCase):
                     decode(log.replace(field, value, 1), 'trace', **opts)
 
     @staticmethod
-    def comparison():
+    def comparison(script='compare.py'):
         import sys
         import types
         from unittest.mock import patch
         import subprocess  # Load before stubbing msvcrt on non-Windows.
         modules = {} if sys.platform == 'win32' else {'msvcrt': types.ModuleType('msvcrt')}
         with patch.dict(sys.modules, modules):
-            return runpy.run_path(str(Path(__file__).with_name('compare.py')))
+            return runpy.run_path(str(Path(__file__).with_name(script)))
 
     @staticmethod
     def move_sample(ns):
@@ -104,6 +104,80 @@ class Trace07(unittest.TestCase):
             self.assertEqual(result['first_action_gate']['budget_ms'], max(.5, .05 * a))
             if noise == 2:
                 self.assertEqual(result['status'], 'not_distinguished_in_both_orders')
+
+    def test_archive_pair_identity(self):
+        r = self.comparison()
+        key = 'first_focus_to_frame_ms'
+        rows = [dict(row, metrics={key: 3 if row['host'] == 'A' else 4})
+                for row in r['plan']() if row['case'] == 'wide']
+        original = r['summarize'](rows, 'wide')
+        self.assertEqual(original[key]['first_action_gate']['reasons'], ['overall', 'AB', 'BA'])
+        self.assertEqual(r['summarize'](rows[::-1], 'wide'), original)
+        i = next(i for i, row in enumerate(rows) if row['stage'] == 'abba')
+        for field, value in [('position', 2), ('position', True), ('host', 'B'), ('order', 'BA'),
+                             ('stage', 'aa'), ('pair', 'unknown'), ('block', -1), ('case', 'min')]:
+            bad = rows.copy()
+            bad[i] = dict(rows[i], **{field: value})
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                r['summarize'](bad, 'wide')
+        for bad in [rows[:i] + rows[i+1:], rows + [rows[i]],
+                    [rows[j-1] if v['position'] == 2 else v for j, v in enumerate(rows)]]:
+            with self.subTest(size=len(bad)), self.assertRaises(ValueError):
+                r['summarize'](bad, 'wide')
+
+    def test_archive_routes(self):
+        runner = self.comparison()
+        bench = runpy.run_path(str(Path(__file__).with_name('bench06.py')))
+        rows = [dict(v, metrics={'first_focus_to_frame_ms': 3})
+                for v in bench['schedule'](runner, 'move')
+                if v['route'] == 'gdi' and v['case'] == 'wide']
+        index = next(i for i, v in enumerate(rows) if v['stage'] == 'abba' and v['host'] == 'B')
+        runner['summarize'](rows, 'wide')
+        for field, value in [('route', 'glass'), ('kind', 'warm')]:
+            bad = rows.copy()
+            bad[index] = dict(rows[index], **{field: value})
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                runner['summarize'](bad, 'wide')
+
+    def test_legacy_projection(self):
+        runner = self.comparison()
+        bench = self.comparison('bench05.py')
+        rows = bench['make_schedule'](runner)
+        for row in rows:
+            row.update(status='ok', metrics=dict.fromkeys(bench['METRICS'], 3 if row['route'] == 'A' else 5))
+        for case in runner['FRAMES']:
+            for mode in ('glass', 'gdi'):
+                result = bench['summarize'](runner, rows, case, mode, True)
+                self.assertEqual(result['core_metrics_missing_pairs'], [])
+                with self.subTest(case=case, mode=mode):
+                    self.assertEqual(bench['summarize'](runner, rows[::-1], case, mode, True), result)
+                    i = next(i for i, v in enumerate(rows) if v['comparison'] == mode
+                             and v['case'] == case and v['stage'] == 'abba' and v['position'] == 2)
+                    for replacement in [rows[i-1], dict(rows[i], route='gdi' if mode == 'glass' else 'glass')]:
+                        bad = rows.copy()
+                        bad[i] = replacement
+                        with self.assertRaises(ValueError):
+                            bench['summarize'](runner, bad, case, mode, True)
+        sample = next(row for row in rows if row['stage'] == 'abba' and row['route'] == 'glass')
+        sample['route'] = 'gdi'
+        with self.assertRaises(ValueError):
+            bench['summarize'](runner, rows, sample['case'], 'glass', True)
+
+    def test_cargo_additional_reports(self):
+        import contextlib
+        import io
+        build = runpy.run_path(str(Path(__file__).with_name('build.py')))
+        names = build['REQUIRED']
+        summary = 'test result: ok. {} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n'
+        log = ''.join(f'test {name} ... ok\n' for name in names) + summary.format(len(names))
+        empty = summary.format(0)
+        with contextlib.redirect_stdout(io.StringIO()):
+            build['verify_tests'](empty + log + empty)
+            for field in ('ignored', 'failed', 'measured', 'filtered out', 'passed'):
+                with self.subTest(field=field), self.assertRaises(SystemExit):
+                    build['verify_tests'](log + empty.replace('0 ' + field, '1 ' + field))
+            with self.assertRaises(SystemExit):
+                build['verify_tests'](log + 'test result: FAILED.\n')
 
     def test_exact_sequences(self):
         for case, buttons in [('wide', 6), ('min', 4)]:

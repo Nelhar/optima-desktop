@@ -300,7 +300,11 @@ impl Desk {
     }
 
     pub(super) fn return_target(&self, from: Role) -> HWND {
-        if self.view().1 {
+        if self.search.open.get() {
+            self.control(QUERY)
+        } else if self.notices.open.get() {
+            self.control(if self.available(FEED) { FEED } else { QUIET })
+        } else if self.view().1 {
             let id = self.last_setting.get();
             self.control(if self.available(id) { id } else { SYSTEM_EDGE })
         } else {
@@ -785,13 +789,21 @@ impl Desk {
         }
     }
 
+    pub(super) fn query_changed(&self, wp: WPARAM, lp: LPARAM) -> bool {
+        let c = HWND(lp.0 as *mut c_void);
+        (wp.0 & 0xffff) as i32 == QUERY
+            && high_word(wp.0) == EN_CHANGE
+            && c == self.control(QUERY)
+            && alive(c)
+    }
+
     fn command(&self, host: &Host, wp: WPARAM, lp: LPARAM) {
         if !self.ready.get() {
             return;
         }
         let id = (wp.0 & 0xffff) as i32;
         let c = HWND(lp.0 as *mut c_void);
-        if id == QUERY && high_word(wp.0) == EN_CHANGE && alive(c) && c == self.control(QUERY) {
+        if self.query_changed(wp, lp) {
             self.filter_search(host);
             return;
         }
@@ -1877,12 +1889,24 @@ impl Desk {
         None
     }
 
+    // The custom result list does not capture the mouse. An edge delivered
+    // elsewhere must end its gesture even when the list keeps keyboard focus.
+    pub(super) fn outside_search_edge(&self, receiver: HWND) {
+        if self.search.open.get() && receiver != self.control(RESULTS) {
+            self.search.cancel_click();
+        }
+    }
+
     pub(super) fn message(&self, host: &Host, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         let root = self.root.get();
         if !alive(root) {
             return None;
         }
+        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP) {
+            self.outside_search_edge(root);
+        }
         match msg {
+            search::WM_REFRESH_SEARCH => self.resume_search(host),
             WM_COMMAND => {
                 self.command(host, wp, lp);
             }

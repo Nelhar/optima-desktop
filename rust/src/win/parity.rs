@@ -305,6 +305,9 @@ unsafe extern "system" fn narrower(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
     unsafe { CallWindowProcW(ORIGINAL.get(), h, msg, w, l) }
 }
 pub(super) fn refuse(h: HWND, n: u32, action: impl FnOnce()) {
+    assert!(refused_count(h, n, action) > 0);
+}
+pub(super) fn refused_count(h: HWND, n: u32, action: impl FnOnce()) -> u32 {
     assert!(alive(h) && ORIGINAL.get().is_none());
     let proc = narrower as *const () as isize;
     let old = unsafe { SetWindowLongPtrW(h, GWLP_WNDPROC, proc) };
@@ -315,7 +318,7 @@ pub(super) fn refuse(h: HWND, n: u32, action: impl FnOnce()) {
     action();
     assert_eq!(unsafe { SetWindowLongPtrW(h, GWLP_WNDPROC, old) }, proc);
     ORIGINAL.set(None);
-    assert!(REFUSALS.get() < n);
+    n - REFUSALS.get()
 }
 #[test]
 fn compensate_partial_placement_and_retry_close() {

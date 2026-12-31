@@ -559,13 +559,48 @@ def first_action_gate(aa, ab, ba):
 
 
 def summarize(rows, case):
-    groups = {order: {} for order in ('AA', 'AB', 'BA')}
+    scored_stages = ('aa', 'abba')
+    expected = {(row['pair'], row['position']): row for row in plan()
+                if row['case'] == case and row['stage'] in scored_stages}
+    pair_ids = {pair for pair, _ in expected}
+    series = None
+    samples = {}
     for row in rows:
-        if row['case'] == case and row['stage'] in ('aa', 'abba'):
-            groups[row['order']].setdefault(row['pair'], []).append(row)
+        pair, position = row.get('pair'), row.get('position')
+        if not (isinstance(pair, str) and pair in pair_ids
+                or row.get('case') == case and row.get('stage') in scored_stages):
+            continue
+        require(isinstance(pair, str) and type(position) is int,
+                f'{case}: invalid comparison pair or position')
+        slot = pair, position
+        require(slot in expected, f'{case}: unexpected comparison slot {slot!r}')
+        require(slot not in samples, f'{case}: duplicate comparison slot {slot!r}')
+        planned = expected[slot]
+        block = row.get('block')
+        comparison, route, kind = (row.get(k) for k in ('comparison', 'route', 'kind'))
+        if comparison is not None:
+            # bench05 projects the slot without block; its exact pair ID encodes it.
+            require(comparison in ('glass', 'gdi') and kind is None
+                    and route == ('A' if planned['host'] == 'A' else comparison),
+                    f'{case}: invalid legacy route')
+            block = row.get('block', planned['block'])
+        elif route is not None or kind is not None:
+            require(route in ('glass', 'gdi') and kind in ('cold', 'warm', 'move'),
+                    f'{case}: invalid comparison route')
+        # Never combine runs from different renderers or different workloads.
+        identity = comparison, comparison or route, kind
+        if series is None:
+            series = identity
+        require(series == identity, f'{case}: mixed comparison series')
+        require(type(block) is int and block == planned['block']
+                and all(row.get(key) == planned[key] for key in ('stage', 'order', 'host', 'case')),
+                f'{case}: comparison slot {slot!r} does not match the plan')
+        samples[slot] = row
+    require(expected and len(samples) == len(expected), f'{case}: unbalanced comparison')
+    groups = {order: {} for order in ('AA', 'AB', 'BA')}
+    for slot, planned in expected.items():
+        groups[planned['order']].setdefault(planned['pair'], []).append(samples[slot])
     aa, ab, ba = (list(groups[order].values()) for order in groups)
-    require(all(len(group) == PAIRS and all(len(pair) == 2 for pair in group)
-                for group in (aa, ab, ba)), f'{case}: unbalanced comparison')
     result = {}
     for key in aa[0][0]['metrics']:
         if key == 'first_focus_to_frame_ns':
