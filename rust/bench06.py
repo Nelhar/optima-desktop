@@ -59,7 +59,8 @@ def decode(log, kind, *, control=None, route=None, case=None, late_text=False):
             if not re.fullmatch(r'\[\d+(?:, \d+){99}\]\n', line):
                 raise ValueError('Missing inclusive timing')
             inclusive = json.loads(line)
-            extra['first_focus_to_frame_ms'] = inclusive[0]/1e6
+            extra['first_focus_to_frame_ns'] = inclusive[0]  # Exact source for the gate.
+            extra['first_focus_to_frame_ms'] = inclusive[0]/1_000_000
             extra['focus_to_frame_ms'] = median(inclusive[4:])/1e6
         m = re.fullmatch(r'times (\d+) (\d+) (\[\d+(?:, \d+)*\]) (\d+) (\d+) (\d+) (\d+)\n', log)
         if not m:

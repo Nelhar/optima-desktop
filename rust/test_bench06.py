@@ -26,14 +26,69 @@ class Trace07(unittest.TestCase):
                 with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                     decode(log.replace(field, value, 1), 'trace', **opts)
 
-    def test_first_action_gate(self):
+    @staticmethod
+    def comparison():
         import sys
         import types
         from unittest.mock import patch
         import subprocess  # Load before stubbing msvcrt on non-Windows.
         modules = {} if sys.platform == 'win32' else {'msvcrt': types.ModuleType('msvcrt')}
         with patch.dict(sys.modules, modules):
-            r = runpy.run_path(str(Path(__file__).with_name('compare.py')))
+            return runpy.run_path(str(Path(__file__).with_name('compare.py')))
+
+    @staticmethod
+    def move_sample(ns):
+        log = (f'times 1 1 {[1] * 100} 31 32 33 34\n'
+               f'inclusive {[ns] + [1] * 99}\n')
+        return decode(log, 'move')[0]
+
+    def test_exact_first_action_boundaries(self):
+        r = self.comparison()
+        key = 'first_focus_to_frame_ms'
+        for a, noise, ab, ba, expected in [
+            (3_500_100, 500_000, 0, 0, ['AA']),
+            (3_500_100, 499_999, 500_000, 500_000, []),
+            (3_500_200, 0, 500_000, 500_000, []),
+            (3_500_200, 0, 500_001, 0, ['AB']),
+            (3_500_200, 0, 0, 500_001, ['BA']),
+            (11_000_000, 550_000, 550_000, 550_000, ['AA']),
+            (11_000_000, 549_999, 550_001, 550_001, ['overall', 'AB', 'BA']),
+            # A median 10,000,009.5 ns: 500,000.5 is above 5%, not equal.
+            (10_000_009, 0, 500_000, 500_001, ['overall', 'BA']),
+            (10_000_010, 0, 500_000, 500_001, ['BA']),
+        ]:
+            with self.subTest(a=a, noise=noise, ab=ab, ba=ba):
+                rows = r['plan']()
+                for row in rows:
+                    ns = a + int(a == 10_000_009 and row['order'] == 'BA')
+                    if row['stage'] == 'aa' and row['position'] == 2:
+                        ns += noise
+                    if row['host'] == 'B':
+                        ns += ab if row['order'] == 'AB' else ba
+                    row['metrics'] = self.move_sample(ns)
+                for legacy in (False, True):
+                    if legacy:
+                        for row in rows:
+                            row['metrics'] = {key: row['metrics'][key]}
+                    result = r['summarize'](rows, 'wide')
+                    self.assertNotIn('first_focus_to_frame_ns', result)
+                    gate = result[key]['first_action_gate']
+                    self.assertEqual(gate['reasons'], expected)
+                    self.assertEqual(gate['veto'], bool(expected))
+
+    def test_first_action_integer_source(self):
+        r = self.comparison()
+        rows = r['plan']()
+        for row in rows:
+            row['metrics'] = self.move_sample(3_500_200)
+        sample = next(row['metrics'] for row in rows if row['stage'] == 'aa')
+        self.assertEqual(sample.get('first_focus_to_frame_ns'), 3_500_200)
+        sample['first_focus_to_frame_ns'] += 1
+        with self.assertRaises(ValueError):
+            r['summarize'](rows, 'wide')
+
+    def test_first_action_gate(self):
+        r = self.comparison()
         for a, noise, ab, ba, veto in [(10, 2, 1, 1, True), (10, .5, 0, 0, True),
                                       (10, 0, .5, .5, False), (10, 0, .6, -.6, True),
                                       (10, 0, -.6, .6, True), (20, 0, .8, .8, False)]:

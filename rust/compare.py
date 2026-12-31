@@ -524,6 +524,40 @@ def distribution(values):
             'min': min(present, default=None), 'max': max(present, default=None)}
 
 
+def first_action_gate(aa, ab, ba):
+    """Use complete pairs only. The historical descriptive stats remain in ms."""
+    def ns(row):
+        metrics = row['metrics']
+        ms = metrics['first_focus_to_frame_ms']
+        if 'first_focus_to_frame_ns' in metrics:
+            value = metrics['first_focus_to_frame_ns']
+        else:
+            # Legacy logs: only accept a reversible whole-ns sample. At this
+            # magnitude adjacent ns are distinct even after conversion to ms.
+            require(0 <= ms < 2**31, 'Ambiguous legacy first-action time')
+            value = round(ms * 1_000_000)
+        require(type(value) is int and value >= 0 and value / 1_000_000 == ms,
+                'Inconsistent first-action time')
+        return value
+
+    def twice_median(values):
+        ordered = sorted(values)
+        return ordered[(len(ordered) - 1) // 2] + ordered[len(ordered) // 2]
+
+    noise = max(abs(ns(y) - ns(x)) for x, y in aa)
+    # Normalize both orders to (control, candidate) before taking differences.
+    forward = [(ns(x), ns(y)) for x, y in ab]
+    reverse = [(ns(x), ns(y)) for y, x in ba]
+    a, b = map(twice_median, zip(*(forward + reverse)))
+    by_order = [twice_median(y - x for x, y in pairs) for pairs in (forward, reverse)]
+    # 40 times max(500,000 ns, median(A)/20), including half-ns medians.
+    limit = max(40 * 500_000, a)
+    reasons = ['AA'] if 40 * noise >= limit else []
+    reasons.extend(label for label, delta in zip(('overall', 'AB', 'BA'), (b - a, *by_order))
+                   if 20 * delta > limit)
+    return dict(veto=bool(reasons), budget_ms=limit / 40_000_000, reasons=reasons)
+
+
 def summarize(rows, case):
     groups = {order: {} for order in ('AA', 'AB', 'BA')}
     for row in rows:
@@ -534,6 +568,8 @@ def summarize(rows, case):
                 for group in (aa, ab, ba)), f'{case}: unbalanced comparison')
     result = {}
     for key in aa[0][0]['metrics']:
+        if key == 'first_focus_to_frame_ns':
+            continue  # Raw precision for the gate, not another reported metric.
         def pair_values(pair):
             return tuple(row['metrics'][key] for row in pair)
 
@@ -567,11 +603,7 @@ def summarize(rows, case):
         # A prospective veto, independent of the historical distinguishability test.
         # Passing one comparison is not approval to promote a renderer.
         if key == 'first_focus_to_frame_ms':
-            budget = max(.5, .05 * a)
-            reasons = ['AA'] if noise >= budget else []
-            reasons.extend(label for label, value in zip(('overall', 'AB', 'BA'), (change, *by_order))
-                           if value > budget)
-            data['first_action_gate'] = dict(veto=bool(reasons), budget_ms=budget, reasons=reasons)
+            data['first_action_gate'] = first_action_gate(aa, ab, ba)
         floor = {'frame_ms': 2, 'cpu_ms': 1}.get(key, 0)
         material = max(noise, .05 * a, floor)
         review = max(noise, (.20 if key.endswith('_ms') else .15) * a, floor)
