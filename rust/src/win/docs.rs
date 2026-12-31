@@ -32,6 +32,12 @@ const DOCUMENT: i32 = 105;
 const VERSION: i32 = 106;
 const TOOL: i32 = 107;
 const CHECK: i32 = 108;
+#[cfg(test)]
+thread_local! {
+    pub(super) static NOTICE: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    pub(super) static READS: Cell<u32> = const { Cell::new(0) };
+    pub(super) static FAIL_REPLACE: Cell<bool> = const { Cell::new(false) };
+}
 const REPORT: i32 = 109;
 const DENY: i32 = 110;
 const ALLOW: i32 = 111;
@@ -45,6 +51,12 @@ const EDIT_STYLE: u32 =
 const BUTTON_STYLE: u32 = WS_TABSTOP.0 | (BS_PUSHBUTTON | BS_MULTILINE) as u32;
 const WM_DOC_BUTTON: u32 = WM_APP + 0x303;
 const ORIGINAL_BUTTON: PCWSTR = w!("OptimaDesktop.Docs03.OriginalButtonProc");
+const ORIGINAL_EDITOR: PCWSTR = w!("OptimaDesktop.Docs.OriginalEditorProc");
+thread_local! {
+    // Outermost synchronous EDIT operation. A fault poisons its remaining
+    // notifications (including nested messages), not the next operation.
+    static EDIT_OPERATION: Cell<Option<HWND>> = const { Cell::new(None) };
+}
 const KEY_ENTER: u8 = 1;
 const KEY_SPACE: u8 = 2;
 const KEY_ESCAPE: u8 = 4;
@@ -56,6 +68,8 @@ const READY: &str =
     "Проверка подключена. Разрешение на чтение требуется отдельно для каждого запуска.";
 const ATTACH: &str = "Подключить проверку";
 const DETACH: &str = "Снять проверку";
+const LIMIT: &str = "Часть текста не вошла. Лимит — 16 000 единиц UTF-16.";
+const NO_SPACE: &str = "Не хватило памяти. Текст мог сохраниться не полностью.";
 
 struct Run {
     id: usize,
@@ -66,6 +80,9 @@ struct Run {
 #[derive(Default)]
 struct ReviewState {
     review: Review,
+    // No editor reads: a later EN_CHANGE permits confirmation, not review.
+    input_fault: Option<&'static str>,
+    amended: bool,
     connected: bool,
     run: Option<Run>,
 }
@@ -221,6 +238,9 @@ impl Docs {
                 return false;
             }
             let editor = self.control(DOCUMENT);
+            if !subclass(editor, ORIGINAL_EDITOR, editor_proc as *const () as isize) {
+                return false;
+            }
             send(editor, EM_SETLIMITTEXT, 16_000, 0);
             send(editor, EM_SETMODIFY, 0, 0);
             self.last_focus.set(editor);
@@ -428,13 +448,15 @@ impl Docs {
         if self.root.get() == HWND::default() {
             return;
         }
-        let (version, connected, asking, pending) = {
+        let (version, connected, asking, pending, fault, amended) = {
             let state = self.state.borrow();
             (
                 state.review.version(),
                 state.connected,
                 state.review.asking(),
                 state.review.pending(),
+                state.input_fault,
+                state.amended,
             )
         };
         let focused = current_focus();
@@ -443,7 +465,15 @@ impl Docs {
         let allow = self.control(ALLOW);
         let withdraw = self.control(WITHDRAW);
         let report = self.control(REPORT);
-        let can_check = connected && !asking && !pending;
+        let can_check = connected && !asking && !pending && (fault.is_none() || amended);
+        set_text(
+            check,
+            if fault.is_some() {
+                "Список исправлен"
+            } else {
+                "Проверить требования"
+            },
+        );
         set_text(
             self.control(VERSION),
             &format!("Версия {version} · Правки только в памяти"),
@@ -459,7 +489,16 @@ impl Docs {
         {
             focus(if can_check { check } else { report });
         }
-        set_text(report, status);
+        if let Some(reason) = fault {
+            let action = if connected {
+                "Исправьте список и нажмите «Список исправлен»."
+            } else {
+                "Исправьте список и подключите проверку."
+            };
+            set_text(report, &format!("{reason} {action}"));
+        } else {
+            set_text(report, status);
+        }
         // SAFETY: only our own action buttons are shown/hidden, without activation.
         unsafe {
             for (hwnd, visible) in [(deny, asking), (allow, asking), (withdraw, pending)] {
@@ -483,6 +522,8 @@ impl Docs {
             let mut state = self.state.borrow_mut();
             let interrupted = state.review.asking() || state.review.pending();
             state.review.edit();
+            state.amended =
+                state.input_fault.is_some() && EDIT_OPERATION.get() == Some(self.control(DOCUMENT));
             (state.connected, interrupted, state.take_timer())
         };
         stop_timer(self.root.get(), timer);
@@ -499,6 +540,7 @@ impl Docs {
         let state = self.state.borrow();
         self.ready.get()
             && state.connected
+            && state.input_fault.is_none()
             && state.review.asking()
             && state.review.version() == version
     }
@@ -510,6 +552,8 @@ impl Docs {
             return None;
         }
         // SAFETY: editor is our live Unicode EDIT on the UI thread; no model borrow is held.
+        #[cfg(test)]
+        READS.set(READS.get() + 1);
         let length = unsafe {
             SetLastError(ERROR_SUCCESS);
             let n = GetWindowTextLengthW(editor);
@@ -533,7 +577,10 @@ impl Docs {
             }
             n as usize
         };
-        Some(String::from_utf16_lossy(buffer.get(..copied)?))
+        if copied + 1 != length || copied > 16_000 {
+            return None;
+        }
+        String::from_utf16(buffer.get(..copied)?).ok()
     }
 
     fn permit(&self, host: &Host) {
@@ -646,6 +693,16 @@ impl Docs {
                     if !state.connected || state.review.asking() || state.review.pending() {
                         return;
                     }
+                    if state.input_fault.is_some() {
+                        if !state.amended {
+                            return;
+                        }
+                        state.input_fault = None;
+                        state.amended = false;
+                        drop(state);
+                        self.refresh_review(READY);
+                        return;
+                    }
                     state.review.request()
                 };
                 if requested {
@@ -728,7 +785,22 @@ impl Docs {
                     && from == self.control(id)
                 {
                     if id == DOCUMENT && self.book() {
+                        #[cfg(test)]
+                        NOTICE.with_borrow_mut(|v| v.push(code));
                         match code {
+                            EN_MAXTEXT | EN_ERRSPACE => {
+                                if EDIT_OPERATION.get().is_some() {
+                                    EDIT_OPERATION.set(Some(HWND::default()));
+                                }
+                                {
+                                    let mut state = self.state.borrow_mut();
+                                    state.input_fault =
+                                        Some(if code == EN_MAXTEXT { LIMIT } else { NO_SPACE });
+                                    state.amended = false;
+                                }
+                                self.cancel_review(READY);
+                                self.cancel_space();
+                            }
                             EN_CHANGE => self.edited(),
                             EN_KILLFOCUS => self.edit_keys.set(0),
                             _ => {}
@@ -979,19 +1051,60 @@ fn delete_fonts(fonts: [HFONT; 3]) {
 }
 
 fn subclass_button(hwnd: HWND) -> bool {
-    // SAFETY: hwnd is a freshly created Unicode BUTTON on this thread. Keep the opaque former
+    subclass(hwnd, ORIGINAL_BUTTON, button_proc as *const () as isize)
+}
+
+fn subclass(hwnd: HWND, key: PCWSTR, procedure: isize) -> bool {
+    // SAFETY: hwnd is a freshly created Unicode control on this thread. Keep the opaque former
     // WNDPROC as a property before installing ours; it is only ever used with CallWindowProcW.
     unsafe {
         let old = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-        if old == 0 || SetPropW(hwnd, ORIGINAL_BUTTON, Some(HANDLE(old as *mut c_void))).is_err() {
+        if old == 0 || SetPropW(hwnd, key, Some(HANDLE(old as *mut c_void))).is_err() {
             return false;
         }
-        if SetWindowLongPtrW(hwnd, GWLP_WNDPROC, button_proc as *const () as isize) == 0 {
-            let _ = RemovePropW(hwnd, ORIGINAL_BUTTON);
+        if SetWindowLongPtrW(hwnd, GWLP_WNDPROC, procedure) == 0 {
+            let _ = RemovePropW(hwnd, key);
             return false;
         }
     }
     true
+}
+
+unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: this token belongs to this EDIT and is forwarded only via CallWindowProcW.
+    unsafe {
+        let old = GetPropW(hwnd, ORIGINAL_EDITOR);
+        if old.0.is_null() {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        if msg == WM_NCDESTROY {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, old.0 as isize);
+            let _ = RemovePropW(hwnd, ORIGINAL_EDITOR);
+        }
+        let outer = EDIT_OPERATION.get().is_none();
+        if outer {
+            EDIT_OPERATION.set(Some(hwnd));
+        }
+        // Inject the error inside EDIT; the real replacement emits the trailing change.
+        #[cfg(test)]
+        if outer
+            && msg == windows::Win32::UI::Controls::EM_REPLACESEL
+            && FAIL_REPLACE.replace(false)
+            && let Ok(parent) = GetParent(hwnd)
+        {
+            SendMessageW(
+                parent,
+                WM_COMMAND,
+                Some(WPARAM(DOCUMENT as usize | (EN_ERRSPACE as usize) << 16)),
+                Some(LPARAM(hwnd.0 as isize)),
+            );
+        }
+        let result = CallWindowProcW(transmute::<*mut c_void, WNDPROC>(old.0), hwnd, msg, wp, lp);
+        if outer {
+            EDIT_OPERATION.set(None);
+        }
+        result
+    }
 }
 
 unsafe extern "system" fn button_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

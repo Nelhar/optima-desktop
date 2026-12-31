@@ -1,6 +1,30 @@
 use optima_desktop::model::*;
 
 #[test]
+fn blank_criteria_follow_unicode_whitespace() {
+    for (middle, empty) in [
+        (" ", true),
+        ("\t", true),
+        ("\u{a0}", true),
+        ("\u{2003}", true),
+        ("\u{202f}", true),
+        ("\u{3000}", true),
+        ("X", false),
+        ("\u{200b}", false),
+    ] {
+        let mut r = Review::default();
+        assert!(r.request());
+        let job = r.allow(|| format!("a\r\n{middle}\r\nb\r\n")).unwrap();
+        let message = if empty {
+            "Пустой критерий: строка 2"
+        } else {
+            "Нет пустых критериев"
+        };
+        assert_eq!(r.finish(&job).as_deref(), Some(message), "{middle:?}");
+    }
+}
+
+#[test]
 fn review_requires_a_deliberate_choice_and_exact_job() {
     let mut a = Review::default();
     let mut b = Review::default();

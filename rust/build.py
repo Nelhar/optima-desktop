@@ -25,6 +25,8 @@ win::layout::tests::workspace_centres_never_overlap
 shortcuts_are_session_only_and_undo_is_atomic
 win::parity::child_refusal_preserves_draft_and_undo
 win::parity::compensate_partial_placement_and_retry_close
+win::parity::book_input_boundary
+win::parity::consent_space_requires_matching_release
 win::parity::deliberate_consent_and_revocation_on_press
 win::parity::drag_and_reopen_no_capture_or_resource_growth
 win::parity::failed_dpi_recovers_on_real_resize
@@ -81,6 +83,7 @@ win::workspace_tests::closed_receipt_opens_from_tile_with_gesture_cue
 failed_second_placement_is_compensated_even_after_partial_effect
 op03_exact_records_and_corruption
 preview_and_undo_survive_write_failures_and_noops
+blank_criteria_follow_unicode_whitespace
 review_requires_a_deliberate_choice_and_exact_job
 '''.split()
 

@@ -11,6 +11,9 @@ import sys
 
 
 CASES = {
+    'edit-errspace': ('win/docs.rs', 'if EDIT_OPERATION.get().is_some() {',
+                      'if code == EN_MAXTEXT && EDIT_OPERATION.get().is_some() {',
+                      'same EDIT confirmed after EN_ERRSPACE'),
     'frames-save': ('win/paint.rs', 'save_frames(dc) else {\n            return false;',
                     'save_frames(dc) else {\n            return true;', 'missing frame after GDI fault clip=false'),
     'frames-clip': ('win/paint.rs', 'frame_dc.clip_frames(islands) else {\n            return false;',
@@ -198,7 +201,7 @@ def main():
                 name = 'src/' + module
                 path = checked(copy / name)
                 content = original[name].decode().replace('\r\n', '\n')
-                expected_count = 8 if case == 'missing-parity' else 1
+                expected_count = 10 if case == 'missing-parity' else 1
                 if content.count(before) != expected_count:
                     sys.exit(f'{case}: ambiguous mutation')
                 path.write_bytes(content.replace(before, after).encode())

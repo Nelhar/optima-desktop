@@ -557,11 +557,21 @@ def summarize(rows, case):
             continue
         if any(s['n'] != s['expected_n'] for s in data.values()) or not data['a']['median']:
             data['status'] = 'insufficient_complete_pairs_or_zero_baseline'
+            if key == 'first_focus_to_frame_ms':
+                data['first_action_gate'] = dict(veto=True, budget_ms=None, reasons=['insufficient_data'])
             continue
         a, b = data['a']['median'], data['b']['median']
         change = b - a
         by_order = [data[order]['median'] for order in ('ab_b_minus_a', 'ba_b_minus_a')]
         noise = data['aa_abs_pair_delta']['max']
+        # A prospective veto, independent of the historical distinguishability test.
+        # Passing one comparison is not approval to promote a renderer.
+        if key == 'first_focus_to_frame_ms':
+            budget = max(.5, .05 * a)
+            reasons = ['AA'] if noise >= budget else []
+            reasons.extend(label for label, value in zip(('overall', 'AB', 'BA'), (change, *by_order))
+                           if value > budget)
+            data['first_action_gate'] = dict(veto=bool(reasons), budget_ms=budget, reasons=reasons)
         floor = {'frame_ms': 2, 'cpu_ms': 1}.get(key, 0)
         material = max(noise, .05 * a, floor)
         review = max(noise, (.20 if key.endswith('_ms') else .15) * a, floor)

@@ -112,6 +112,144 @@ fn queued_space_cancel_and_shortcut_identity() {
     a.shutdown();
 }
 #[test]
+fn book_input_boundary() {
+    use windows::Win32::UI::Controls::{EM_REPLACESEL, EM_SETSEL};
+    let a = open_desk();
+    click(a.root(Desk), 202);
+    let h = a.root(Book);
+    let e = child(h, 105);
+    let replace = |s: &str| {
+        let text: Vec<_> = s.encode_utf16().chain([0]).collect();
+        send(e, EM_SETSEL, 0, -1);
+        send(e, EM_REPLACESEL, 1, text.as_ptr() as isize);
+    };
+    click(h, 107);
+    assert!(focus(e));
+    docs::READS.set(0);
+    let entry = a.entry(Book).unwrap();
+    let doc = entry.doc.as_ref().unwrap();
+    let check = child(h, 108);
+    let enabled = || unsafe { IsWindowEnabled(check) }.as_bool();
+    let report = || get_text(child(h, 109));
+    for (size, tag) in [(15999, 'A'), (16000, 'B'), (16001, 'C')] {
+        if size == 15999 {
+            replace(&"x".repeat(15998));
+        }
+        docs::NOTICE.with_borrow_mut(Vec::clear);
+        send(e, WM_CHAR, tag as usize, 1);
+        let text = get_text(e);
+        let events = docs::NOTICE.take();
+        assert_eq!(text.len(), size.min(16000));
+        assert_eq!(text.ends_with(tag), size <= 16000);
+        assert_eq!(events.contains(&EN_MAXTEXT), size > 16000);
+        if size <= 16000 {
+            assert!(enabled());
+        } else {
+            assert!(
+                report().contains("16 000") && !enabled(),
+                "missing truncation warning: {}",
+                report()
+            );
+        }
+    }
+    click(h, 107);
+    click(h, 107);
+    assert!(!enabled() && report().contains("16 000"));
+    let prefix = format!("{}\r\n🦀", "y".repeat(15_996));
+    assert_eq!(prefix.encode_utf16().count(), 16_000);
+    for (n, tag) in [(0, ""), (1, "Z")] {
+        docs::NOTICE.with_borrow_mut(Vec::clear);
+        replace(&format!("{prefix}{tag}"));
+        let text = get_text(e);
+        let events = docs::NOTICE.take();
+        assert_eq!(events.contains(&EN_MAXTEXT), n == 1);
+        assert!(text == prefix);
+        assert!(report().contains("16 000"));
+        assert_eq!(enabled(), n == 0, "truncated replacement confirmed itself");
+    }
+    let correct = || {
+        replace("один\r\n\u{202f}\r\nконец 🦀");
+        assert!(enabled() && get_text(check).contains("исправлен"));
+        click(h, 108);
+        assert!(!shown(child(h, 111)) && doc.timer_id() == 0);
+        click(h, 108);
+        assert!(shown(child(h, 111)));
+    };
+    correct();
+    assert_eq!(docs::READS.get(), 0);
+    let old_allow = child(h, 111);
+    let signal = |code: u32| send(h, WM_COMMAND, 105 | (code as usize) << 16, e.0 as isize);
+    signal(EN_ERRSPACE);
+    assert!(!enabled() && !shown(old_allow) && report().contains("памяти"));
+    send(old_allow, BM_CLICK, 0, 0);
+    correct();
+    docs::NOTICE.with_borrow_mut(Vec::clear);
+    docs::FAIL_REPLACE.set(true);
+    replace("незавершённая правка");
+    let notices = docs::NOTICE.take();
+    let fault = notices.iter().position(|&n| n == EN_ERRSPACE).unwrap();
+    assert!(notices[fault + 1..].contains(&EN_CHANGE));
+    assert!(!enabled(), "same EDIT confirmed after EN_ERRSPACE");
+    assert!(report().contains("памяти") && !shown(child(h, 111)));
+    assert_eq!(doc.timer_id(), 0);
+    assert_eq!(docs::READS.get(), 0);
+    correct();
+    assert_eq!(docs::READS.get(), 0);
+    click(h, 111);
+    let stale = doc.timer_id();
+    assert_ne!(stale, 0);
+    signal(EN_MAXTEXT);
+    assert_eq!(doc.timer_id(), 0);
+    signal(EN_CHANGE);
+    assert!(report().contains("16 000"));
+    assert!(!enabled(), "late EN_CHANGE accepted without a new edit");
+    send(check, BM_CLICK, 0, 0);
+    assert!(report().contains("16 000"));
+    correct();
+    assert_eq!(docs::READS.get(), 1);
+    click(h, 111);
+    let current = doc.timer_id();
+    assert_ne!(current, 0);
+    assert_ne!(current, stale);
+    send(h, WM_TIMER, stale, 0);
+    assert_eq!(doc.timer_id(), current);
+    send(h, WM_TIMER, current, 0);
+    assert!(report().contains("Пустой критерий: строка 2"));
+    assert_eq!(docs::READS.get(), 2);
+    a.shutdown();
+}
+
+#[test]
+fn consent_space_requires_matching_release() {
+    let a = open_desk();
+    click(a.root(Desk), 202);
+    let h = a.root(Book);
+    let entry = a.entry(Book).unwrap();
+    let d = entry.doc.as_ref().unwrap();
+    click(h, 107);
+    click(h, 108);
+    let allow = child(h, 111);
+    assert!(focus(allow));
+    docs::READS.set(0);
+    key(&a, VK_SPACE, WM_KEYDOWN, false);
+    assert_eq!((d.timer_id(), docs::READS.get()), (0, 0));
+    press(&a, VK_TAB);
+    assert_ne!(unsafe { GetFocus() }, allow);
+    key(&a, VK_SPACE, WM_KEYUP, false);
+    assert_eq!((d.timer_id(), docs::READS.get()), (0, 0));
+    assert!(focus(allow));
+    key(&a, VK_SPACE, WM_KEYDOWN, false);
+    key(&a, VK_SPACE, WM_KEYDOWN, true);
+    assert_eq!((d.timer_id(), docs::READS.get()), (0, 0));
+    key(&a, VK_SPACE, WM_KEYUP, false);
+    let id = d.timer_id();
+    assert_ne!(id, 0);
+    key(&a, VK_SPACE, WM_KEYUP, false);
+    assert_eq!((d.timer_id(), docs::READS.get()), (id, 1));
+    a.shutdown();
+}
+
+#[test]
 fn deliberate_consent_and_revocation_on_press() {
     let a = open_desk();
     click(a.root(Desk), 202);
@@ -251,6 +389,27 @@ fn child_refusal_preserves_draft_and_undo() {
     refuse(r, 12, || click(h, 209));
     assert!(shown(child(h, 210)));
     assert_eq!(send(child(h, 206), CB_GETCURSEL, 0, 0), 1);
+    assert_eq!(a.desk.saved(), saved);
+    let can_apply = || unsafe { IsWindowEnabled(child(h, 209)) }.as_bool();
+    let status = || get_text(child(h, 213));
+    assert!(!can_apply());
+    assert!(
+        status().contains("размер окна"),
+        "disabled Apply: {}",
+        status()
+    );
+    let mut rect = frame(h).unwrap();
+    rect.right += 32;
+    assert!(move_to(h, rect) && can_apply());
+    // position() retries a single WM_WINDOWPOSCHANGING fault internally.
+    // Fail both calls in the publish pass, not the subsequent preview.
+    refuse(r, 2, || click(h, 209));
+    assert!(
+        can_apply() && shown(child(h, 210)),
+        "retry unavailable: {}",
+        status()
+    );
+    assert!(status().contains("Повторите"));
     assert_eq!(a.desk.saved(), saved);
     press(&a, VK_ESCAPE);
     refuse(r, 12, || click(h, 204));

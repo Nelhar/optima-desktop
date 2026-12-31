@@ -45,6 +45,12 @@ def trace07(route, case, late_text):
     return tags + ['children', 'copy', 'captured', 'closed']
 
 
+def memory_x64(token):
+    if not re.fullmatch(r'[0-9]{1,20}', token) or int(token) >= 1 << 64:
+        raise ValueError('Invalid x64 memory counter')
+    return int(token)
+
+
 def decode(log, kind, *, control=None, route=None, case=None, late_text=False):
     if kind in ('warm', 'move'):
         extra = {}
@@ -67,15 +73,15 @@ def decode(log, kind, *, control=None, route=None, case=None, late_text=False):
             raise ValueError('Capture outside focus interval')
         return {**extra, 'setup_ms': int(m[1])/1e6, 'first_ms': int(m[2])/1e6,
                 'second_ms': values[0]/1e6, 'warm_ms': median(values[4:])/1e6,
-                'warm_private': int(m[4]), 'warm_ws': int(m[5]),
-                'reset_private': int(m[6]), 'reset_ws': int(m[7])}, values
+                'warm_private': memory_x64(m[4]), 'warm_ws': memory_x64(m[5]),
+                'reset_private': memory_x64(m[6]), 'reset_ws': memory_x64(m[7])}, values
     if kind == 'trace':
         points = []
         for line in log.splitlines():
             tag, name, ns, private, ws = line.split()
             if tag != 'point':
                 raise ValueError(line)
-            points.append([name, int(ns), int(private), int(ws)])
+            points.append([name, int(ns), memory_x64(private), memory_x64(ws)])
         if control == '07':
             if [x[0] for x in points] != trace07(route, case, late_text):
                 raise ValueError('Incomplete or out-of-order 07 trace')
@@ -174,6 +180,9 @@ def run(b, r, api, dest, mode, paths, inputs, locate_role, control):
         for case in r['FRAMES']:
             group = [v for v in rows if v['route'] == route and v['case'] == case]
             stats = r['summarize'](group, case)
+            if mode == 'move':
+                gate = stats['first_focus_to_frame_ms']['first_action_gate']
+                print(route, case, 'first_action_gate', gate)
             if mode in ('warm', 'move'):
                 for metric, value in stats.items():
                     if not metric.endswith('_ms'):

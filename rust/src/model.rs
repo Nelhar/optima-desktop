@@ -66,7 +66,7 @@ impl Review {
             .strip_suffix('\n')
             .unwrap_or(&job.0)
             .split('\n')
-            .position(|s| s.trim_matches([' ', '\t', '\r', '\u{a0}']).is_empty());
+            .position(|s| s.trim().is_empty());
         Some(match line {
             Some(n) => format!("Пустой критерий: строка {}", n + 1),
             None => "Нет пустых критериев".into(),

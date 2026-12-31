@@ -851,7 +851,11 @@ impl Desk {
             }
             APPLY if editing => {
                 if !self.publish(host, Publish::Apply) && self.ready_for(token) {
-                    self.status("Не удалось применить. Повторите или отмените.");
+                    self.status(if self.layout_ok.get() {
+                        "Не удалось применить. Повторите или отмените."
+                    } else {
+                        BAD_LAYOUT
+                    });
                     focus(self.control(CANCEL));
                 } else if self.ready_for(token) {
                     focus(self.control(SETTINGS));
