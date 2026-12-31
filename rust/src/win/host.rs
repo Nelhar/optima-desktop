@@ -102,7 +102,19 @@ enum Activation {
     Search(Option<u64>),
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct FolderProbe {
+    pub lookup_error: Cell<Option<windows::core::HRESULT>>,
+    pub requests: RefCell<Vec<windows::core::GUID>>,
+    pub outcome: Cell<Option<explorer::Outcome>>,
+    pub preparing: Cell<Option<fn(&Host)>>,
+    pub menu: Cell<Option<fn(&Host)>>,
+}
+
 pub(super) struct Host {
+    #[cfg(test)]
+    pub folders: FolderProbe,
     spaces: Cell<spaces::Spaces>,
     visibility_pending: Cell<bool>,
     windows: [RefCell<Option<Rc<Entry>>>; 3],
@@ -137,6 +149,8 @@ impl Host {
             return None;
         }
         let host = Rc::new(Self {
+            #[cfg(test)]
+            folders: Default::default(),
             spaces: Default::default(),
             visibility_pending: Cell::new(false),
             windows: Default::default(),
@@ -636,6 +650,76 @@ impl Host {
     pub fn commit(&self, s: Settings) -> bool {
         s.valid() && (!self.hidden || self.writer.borrow().as_ref().is_none_or(|write| write(s)))
     }
+    pub fn folder_menu(&self, button: HWND, at: Option<POINT>) -> Option<explorer::Place> {
+        let places = explorer::Place::ALL;
+        let choice = if self.hidden {
+            let choice = self.menu_choice.take();
+            #[cfg(test)]
+            if let Some(callback) = self.folders.menu.take() {
+                callback(self);
+            }
+            choice
+        } else {
+            let r = frame(button)?;
+            let p = at.unwrap_or(POINT {
+                x: r.left,
+                y: r.bottom,
+            });
+            let labels = places.map(|p| format!("{} · Проводник", p.title()));
+            popup(
+                self.root(Desk),
+                p,
+                &labels.each_ref().map(String::as_str),
+                None,
+                None,
+            )
+        };
+        places.get(usize::from(choice?)).copied()
+    }
+
+    pub fn open_folder(
+        &self,
+        place: explorer::Place,
+        current: impl Fn() -> bool,
+    ) -> explorer::Outcome {
+        use explorer::Outcome;
+        let valid = || {
+            current()
+                && !self.quit.get()
+                && !self.changing.get()
+                && !self.opening.get()
+                && !self.closing.get()
+                && self.active() == Some(Desk)
+        };
+        if !valid() {
+            return Outcome::Cancelled;
+        }
+        #[cfg(not(test))]
+        if !self.hidden {
+            return explorer::open(self.root(Desk), place, valid);
+        }
+        // A hidden process must never even resolve a real folder.
+        #[cfg(test)]
+        if self.hidden {
+            return explorer::probe(
+                self.root(Desk),
+                place,
+                valid,
+                || {
+                    if let Some(callback) = self.folders.preparing.take() {
+                        callback(self);
+                    }
+                    self.folders.lookup_error.take().unwrap_or_default()
+                },
+                |id| {
+                    self.folders.requests.borrow_mut().push(id);
+                    self.folders.outcome.take().unwrap_or(Outcome::Accepted)
+                },
+            );
+        }
+        Outcome::Unavailable
+    }
+
     pub fn task_menu(
         &self,
         button: HWND,
@@ -757,12 +841,7 @@ impl Host {
         choice
     }
     pub fn route(&self, msg: &MSG) -> bool {
-        if matches!(
-            msg.message,
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP
-        ) {
-            self.desk.outside_search_edge(msg.hwnd);
-        }
+        self.desk.outside_list_edge(msg.hwnd, msg.message);
         // Native BN_CLICKED is synchronous. A posted permission notification
         // cannot establish user consent, even if its control is still alive.
         if msg.message == WM_COMMAND

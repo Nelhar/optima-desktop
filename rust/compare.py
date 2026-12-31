@@ -575,6 +575,9 @@ def summarize(rows, case):
         slot = pair, position
         require(slot in expected, f'{case}: unexpected comparison slot {slot!r}')
         require(slot not in samples, f'{case}: duplicate comparison slot {slot!r}')
+        # A capture can have metrics before its frame has passed validation.
+        require(row.get('status', 'ok') == 'ok',
+                f'{case}: unsuccessful measurement in {pair}, position {position}')
         planned = expected[slot]
         block = row.get('block')
         comparison, route, kind = (row.get(k) for k in ('comparison', 'route', 'kind'))

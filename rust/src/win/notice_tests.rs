@@ -868,13 +868,25 @@ fn search_split_click_on_background_is_inert() {
         queue(a, list, WM_LBUTTONUP, 0, INSIDE);
         assert_eq!(a.activations.get(), before, "root release left press armed");
         queue(a, list, WM_LBUTTONDOWN, 1, INSIDE);
-        queue(a, available(h, 225), WM_LBUTTONUP, 0, INSIDE);
+        // A document window cannot cancel the press via a Desk child procedure.
+        queue(a, hidden_root(a, Receipt), WM_LBUTTONUP, 0, INSIDE);
         queue(a, list, WM_LBUTTONUP, 0, INSIDE);
         assert_eq!(
             a.activations.get(),
             before,
             "queued release left press armed"
         );
+        for id in [226, 225] {
+            queue(a, list, WM_LBUTTONDOWN, 1, INSIDE);
+            send(available(h, id), WM_LBUTTONUP, 0, INSIDE);
+            assert_eq!(own_focus(a), list);
+            queue(a, list, WM_LBUTTONUP, 0, INSIDE);
+            assert_eq!(
+                a.activations.get(),
+                before,
+                "child release left search armed: {id}"
+            );
+        }
         // A new outside DOWN also cancels a press whose UP never arrived.
         queue(a, list, WM_LBUTTONDOWN, 1, INSIDE);
         queue(a, h, WM_LBUTTONDOWN, 1, INSIDE);
@@ -958,4 +970,136 @@ fn search_during_close_rebuild() {
 #[test]
 fn search_during_close_selection() {
     search_during_close(LB_SETCURSEL);
+}
+
+// Astra, Native 13.1. Same split gesture as the search regression, on FEED.
+#[test]
+fn astra_notice_split_release_requires_fresh_press() {
+    with_desk(|a, h| {
+        let epoch = a.entry(Book).unwrap().epoch;
+        a.desk.notify_review(epoch, 1);
+        let list = open_single_notice(a, h);
+        let before = a.activations.get();
+        queue(a, list, WM_LBUTTONDOWN, 1, INSIDE);
+        queue(a, h, WM_LBUTTONUP, 0, INSIDE);
+        assert_eq!(own_focus(a), list);
+        assert_eq!(a.activations.get(), before);
+        assert_unread(h, "1");
+        // No intervening DOWN. Another DOWN could hide a stale gesture.
+        queue(a, list, WM_LBUTTONUP, 0, INSIDE);
+        assert_eq!(a.activations.get(), before, "orphan UP opened a notice");
+        assert_eq!(a.active(), Some(Desk));
+        assert_eq!(own_focus(a), list);
+        assert_unread(h, "1");
+        mouse(a, list, WM_LBUTTONDOWN, WM_LBUTTONUP, 1);
+        assert_eq!(a.active(), Some(Book));
+        assert_eq!(a.activations.get(), before + 1);
+        assert_eq!(desk_from(a, Book), h);
+        assert_unread(h, "0");
+    });
+}
+
+#[test]
+fn notice_outside_release_routes_are_independent() {
+    with_desk(|a, h| {
+        a.desk.notify_review(a.entry(Book).unwrap().epoch, 1);
+        let list = open_single_notice(a, h);
+        let before = a.activations.get();
+        let bell = available(h, NOTICE_BUTTON);
+        for (route, receiver, posted) in [
+            ("root", h, false),
+            ("queue", hidden_root(a, Receipt), true),
+            ("child", bell, false),
+            ("status", direct(h, 213), false),
+            ("caption", direct(h, WORKSPACE_TITLE), false),
+            ("posted child", bell, true),
+            ("remove", available(h, 231), false),
+            ("clear", available(h, 232), false),
+        ] {
+            queue(a, list, WM_LBUTTONDOWN, 1, INSIDE);
+            if posted {
+                queue(a, receiver, WM_LBUTTONUP, 0, INSIDE);
+            } else {
+                send(receiver, WM_LBUTTONUP, 0, INSIDE);
+            }
+            assert_eq!(own_focus(a), list);
+            queue(a, list, WM_LBUTTONUP, 0, INSIDE);
+            assert_eq!(a.activations.get(), before, "notice release: {route}");
+            assert_eq!(a.active(), Some(Desk));
+            assert_unread(h, "1");
+        }
+        mouse(a, list, WM_LBUTTONDOWN, WM_LBUTTONUP, 1);
+        assert_eq!(a.active(), Some(Book));
+        assert_eq!(a.activations.get(), before + 1);
+        assert_eq!(desk_from(a, Book), h);
+        assert_unread(h, "0");
+    });
+}
+
+#[test]
+fn notice_buttons_keep_direct_clicks() {
+    with_desk(|a, h| {
+        let epoch = a.entry(Book).unwrap().epoch;
+        a.desk.notify_review(epoch, 1);
+        a.desk.notify_review(epoch, 2);
+        click(h, NOTICE_BUTTON);
+        let list = available(h, NOTICE_LIST);
+        let before = a.activations.get();
+        for (id, count) in [(231, 1), (232, 0)] {
+            let button = available(h, id);
+            send(button, WM_LBUTTONDOWN, 1, INSIDE);
+            send(button, WM_LBUTTONUP, 0, INSIDE);
+            assert_eq!(
+                send(list, LB_GETCOUNT, 0, 0),
+                count,
+                "button {id} lost click"
+            );
+            assert_eq!(a.activations.get(), before);
+            assert_unread(h, &count.to_string());
+        }
+    });
+}
+
+// A local removal changes the projection without an incoming notice or a new Book.
+#[test]
+fn astra_notice_enter_cannot_follow_removed_row() {
+    with_desk(|a, h| {
+        let writes = watch_writes(a, true);
+        let epoch = a.entry(Book).unwrap().epoch;
+        a.desk.notify_review(epoch, 1);
+        click(h, 203);
+        click(h, 208);
+        click(h, 209);
+        assert_eq!(writes.get(), 1);
+        click(h, NOTICE_BUTTON);
+        let list = available(h, NOTICE_LIST);
+        assert_eq!(own_focus(a), list);
+        assert_eq!(send(list, LB_GETCOUNT, 0, 0), 2);
+        assert_eq!(send(list, LB_GETCURSEL, 0, 0), 0);
+        assert!(list_text(list, 0).contains("Панели"));
+        assert!(list_text(list, 1).contains("Книга"));
+        let before = a.activations.get();
+        let remove = available(h, 231);
+        inject(list, LB_GETCURSEL, remove, BM_CLICK, 0, || {
+            press(a, VK_RETURN)
+        });
+        // Distinguish an inert injection from a successful regression test.
+        assert_eq!(send(list, LB_GETCOUNT, 0, 0), 1, "check nested removal");
+        assert!(list_text(list, 0).contains("Книга"));
+        assert_eq!(a.activations.get(), before, "Enter followed the next row");
+        assert_eq!(a.active(), Some(Desk));
+        assert_unread(h, "1");
+        assert_eq!(own_focus(a), list, "nested removal lost list focus");
+        assert_eq!(
+            send(list, LB_GETCURSEL, 0, 0),
+            0,
+            "nested removal lost selection"
+        );
+        press(a, VK_RETURN);
+        assert_eq!(a.active(), Some(Book));
+        assert_eq!(a.activations.get(), before + 1);
+        assert_eq!(desk_from(a, Book), h);
+        assert_unread(h, "0");
+        assert_eq!(writes.get(), 1);
+    });
 }

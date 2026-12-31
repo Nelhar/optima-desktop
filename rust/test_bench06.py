@@ -125,6 +125,43 @@ class Trace07(unittest.TestCase):
             with self.subTest(size=len(bad)), self.assertRaises(ValueError):
                 r['summarize'](bad, 'wide')
 
+    def test_failed_archive_slot_with_metrics(self):
+        runner = self.comparison()
+        rows = [dict(t, metrics={'frame_ms': 30}) for t in runner['plan']()]
+        last = rows[-1]
+        case = last['case']
+        self.assertEqual(last['stage'], 'abba')
+        original = runner['summarize'](rows, case)
+        self.assertEqual(original['frame_ms']['a']['n'], 24)
+        for row in rows:
+            row['status'] = 'ok'
+        self.assertEqual(runner['summarize'](rows, case), original)
+        for row in (last, next(t for t in rows if t['case'] == case and t['stage'] == 'aa')):
+            for status in ('error', 'skipped', None, False):
+                row['status'] = status
+                with self.subTest(slot=row['pair'], status=status), self.assertRaisesRegex(
+                        ValueError, f"{row['pair']}.*position {row['position']}"):
+                    runner['summarize'](rows, case)
+            row['status'] = 'ok'
+
+    def test_legacy_failed_pair_remains_incomplete(self):
+        runner = self.comparison()
+        bench = self.comparison('bench05.py')
+        rows = bench['make_schedule'](runner)
+        for row in rows:
+            row.update(status='ok', metrics=dict.fromkeys(bench['METRICS'], 3))
+        bad = next(r for r in rows if r['stage'] == 'abba' and r['route'] == 'glass')
+        bad['status'] = 'error'
+        result = bench['summarize'](runner, rows[::-1], bad['case'], 'glass', True)
+        self.assertEqual(result['runs_by_status']['error'], 1)
+        self.assertEqual(result['pairs'][bad['order']]['frame_complete_pairs'], 11)
+        for key in bench['CORE_METRICS']:
+            metric = result['metrics'][key]
+            self.assertEqual((metric['a']['n'], metric['b']['n']), (23, 23))
+            self.assertIn('insufficient', metric['status'])
+        self.assertEqual(bad['status'], 'error')
+        self.assertEqual(bad['metrics'], dict.fromkeys(bench['METRICS'], 3))
+
     def test_archive_routes(self):
         runner = self.comparison()
         bench = runpy.run_path(str(Path(__file__).with_name('bench06.py')))

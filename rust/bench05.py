@@ -216,8 +216,13 @@ def summarize(runner, rows, case, comparison, valid_environment):
             complete.update(eligible)
             for row in pair:
                 sample = row.get('metrics', {})
-                projected.append(dict(row, host='A' if row['route'] == 'A' else 'B',
-                                      metrics={key: sample[key] if key in eligible else None for key in METRICS}))
+                slot = dict(row, host='A' if row['route'] == 'A' else 'B',
+                            metrics={key: sample[key] if key in eligible else None for key in METRICS})
+                if not both_ok:
+                    # Two missing-value placeholders, not raw measurements.
+                    # Keep the actual statuses in the archive and runs_by_status.
+                    del slot['status']
+                projected.append(slot)
         counts[order] = {'planned_pairs': len(pairs), 'frame_complete_pairs': complete['frames'],
                          'usable_pairs_by_metric': {key: complete[key] for key in METRICS}}
     metrics = runner['summarize'](projected, case)

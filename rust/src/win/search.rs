@@ -16,6 +16,7 @@ pub(super) const WM_REFRESH_SEARCH: u32 = WM_APP + 0x304;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
     Document(Role, Option<u64>),
+    Folder(Place),
     Setting(i32),
 }
 
@@ -23,10 +24,13 @@ enum Target {
 pub(super) struct Search {
     pub(super) open: Cell<bool>,
     pub(super) busy: Cell<bool>,
+    pub(super) reading_selection: Cell<bool>,
+    folder_pending: Cell<bool>,
+    pub(super) menu_press: Cell<Option<u64>>,
     revision: Cell<u64>,
     rows: RefCell<Vec<Target>>,
     pressed: Cell<Option<(usize, Target)>>,
-    gesture: Cell<u64>,
+    pub(super) gesture: Cell<u64>,
     dirty: Cell<bool>,
     posted: Cell<bool>,
 }
@@ -38,6 +42,7 @@ impl Search {
     }
 
     pub(super) fn cancel_click(&self) {
+        self.menu_press.take();
         self.gesture.set(self.gesture.get().wrapping_add(1));
         self.pressed.take();
     }
@@ -45,6 +50,8 @@ impl Search {
     pub(super) fn reset(&self) {
         self.open.set(false);
         self.busy.set(false);
+        self.reading_selection.set(false);
+        self.folder_pending.set(false);
         self.dirty.set(false);
         self.posted.set(false);
         self.cancel_click();
@@ -92,6 +99,13 @@ fn matches_query(host: &Host, query: &str) -> Vec<(String, Target)> {
             Target::Document(role, epoch),
         );
     }
+    for place in Place::ALL {
+        add(
+            format!("{} · Проводник", place.title()),
+            "папка explorer",
+            Target::Folder(place),
+        );
+    }
     for (id, name) in [
         (SYSTEM_EDGE, "Системная полоса"),
         (ISLAND_EDGE, "Острова"),
@@ -136,7 +150,7 @@ impl Desk {
                 WS_TABSTOP.0 | style,
                 WS_EX_CLIENTEDGE.0,
             );
-            if !alive(c) || (id == RESULTS && !subclass(c)) {
+            if !alive(c) || !subclass(c) {
                 for key in [QUERY, RESULTS] {
                     if self.ready_for(token) && alive(self.control(key)) {
                         // SAFETY: only our two unpublished children on the UI thread.
@@ -398,6 +412,37 @@ impl Desk {
                     });
                 }
             }
+            Target::Folder(place) => {
+                let s = &self.search;
+                let gesture = s.gesture.get();
+                let from = focused();
+                let list = self.control(RESULTS);
+                let valid = || {
+                    // LB_GETCURSEL can itself synchronously change the query.
+                    self.ready_for(token)
+                        && self.available(RESULTS)
+                        && self.control(RESULTS) == list
+                        && send(list, LB_GETCURSEL, 0, 0).0 == index as isize
+                        && self.ready_for(token)
+                        && self.layout_ok.get()
+                        && !self.placing.get()
+                        && !self.publishing.get()
+                        && !self.workspace.menu_open.get()
+                        && (from == list || from == self.control(QUERY))
+                        && focused() == from
+                        && s.open.get()
+                        && !s.dirty.get()
+                        && s.gesture.get() == gesture
+                        && s.revision.get() == host.space_revision()
+                        && s.target(index) == Some(target)
+                };
+                s.folder_pending.set(true);
+                let outcome = host.open_folder(place, valid);
+                s.folder_pending.set(false);
+                if self.ready_for(token) && s.open.get() && !s.dirty.get() {
+                    self.report_folder(place, outcome);
+                }
+            }
             Target::Setting(id) => {
                 // Keep the search controls intact until the destination owns focus.
                 if self.available(SETTINGS) && enabled(self.control(id)) {
@@ -444,7 +489,11 @@ impl Desk {
         if !self.search.open.get() {
             return None;
         }
-        if c != focused() || self.search.busy.get() {
+        if c != focused() {
+            return Some(true);
+        }
+        // Shell preparation may pump messages. Allow cancellation, not a second action.
+        if self.search.busy.get() && !(k == VK_ESCAPE.0 && self.search.folder_pending.get()) {
             return Some(true);
         }
         if k == VK_ESCAPE.0 {
@@ -466,15 +515,26 @@ impl Desk {
         if k != VK_RETURN.0 && k != VK_DOWN.0 && k != VK_UP.0 {
             return Some(false);
         }
+        // A nested repeat can arrive before Host records the initial key as held.
+        // It must neither submit a second request nor invalidate the first one.
+        if k == VK_RETURN.0 && repeated(msg.lParam) {
+            return Some(true);
+        }
         self.search.cancel_click();
+        // Reading the selection is already part of the keyboard action. Unlike
+        // busy, this guard must not block a nested Esc or query refresh.
+        if self.search.reading_selection.replace(true) {
+            return Some(true);
+        }
         let gesture = self.search.gesture.get();
         let list = self.control(RESULTS);
         let selected = send(list, LB_GETCURSEL, 0, 0).0;
+        self.search.reading_selection.set(false);
         if self.search.dirty.get() || self.search.gesture.get() != gesture || focused() != c {
             return Some(true);
         }
         if k == VK_RETURN.0 {
-            if !repeated(msg.lParam) && selected >= 0 {
+            if selected >= 0 {
                 self.open_hit(host, selected as usize);
             }
         } else {

@@ -301,8 +301,11 @@ impl Desk {
         }
         let n = &self.notices;
         let revision = n.revision();
+        // Local removal does not change the arrival serial or book epoch.
+        // Every rebuild cancels the gesture before replacing displayed IDs.
+        let gesture = n.gesture.get();
         let i = usize::try_from(send(self.control(FEED), LB_GETCURSEL, 0, 0).0).ok()?;
-        if n.revision() != revision {
+        if n.revision() != revision || n.gesture.get() != gesture {
             return None;
         }
         n.displayed.borrow().get(i).copied()

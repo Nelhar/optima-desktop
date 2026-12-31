@@ -91,7 +91,7 @@ impl Desk {
             ),
         ] {
             let c = make_child(root, id, class, title, style, 0);
-            if !alive(c) || (!(WORKSPACE_LABEL..SPACES).contains(&id) && !subclass(c)) {
+            if !alive(c) || !subclass(c) {
                 return false;
             }
             show(c, false);

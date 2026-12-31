@@ -20,6 +20,7 @@ pub use raster::render_frame;
 pub use steps::serve;
 mod desk;
 mod docs;
+mod explorer;
 mod glass;
 mod host;
 mod layout;

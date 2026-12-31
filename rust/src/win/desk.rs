@@ -30,7 +30,9 @@ use windows::{
 };
 
 use super::{
-    Host, Role, alive, apply_font, child, child_box, desk_event, focus, font, get_text,
+    Host, Role, alive, apply_font, child, child_box, desk_event,
+    explorer::{Outcome, Place},
+    focus, font, get_text,
     layout::{Plan, plan},
     make_child, paint, position, px, set_text, shown,
 };
@@ -362,7 +364,7 @@ impl Desk {
             if EDITOR.contains(&id) || id >= FIRST_CAPTION {
                 show(c, false);
             }
-            if TAB_ORDER.contains(&id) && !subclass(c) {
+            if !subclass(c) {
                 return false;
             }
         }
@@ -1031,6 +1033,60 @@ impl Desk {
         }
     }
 
+    fn report_folder(&self, place: Place, outcome: Outcome) {
+        let message = match outcome {
+            Outcome::Accepted => "запрос передан",
+            Outcome::Denied => "доступ запрещён",
+            Outcome::Unavailable => "недоступно",
+            Outcome::Unconfirmed => "нет подтверждения",
+            Outcome::Cancelled => return,
+        };
+        self.status(&format!("{}: {message}", place.title()));
+    }
+
+    fn folder_menu(&self, host: &Host, button: HWND, screen: Option<POINT>) {
+        let token = self.token();
+        let revision = host.space_revision();
+        let valid = || {
+            self.ready_for(token)
+                && self.layout_ok.get()
+                && !self.placing.get()
+                && !self.publishing.get()
+                && self.drag.get().is_none()
+                && !self.view().1
+                && !self.search.open.get()
+                && !self.search.busy.get()
+                && !self.notices.open.get()
+                && self.available(SEARCH)
+                && self.control(SEARCH) == button
+                && host.active() == Some(Role::Desk)
+                && host.space_revision() == revision
+        };
+        if !valid() {
+            return;
+        }
+        if screen.is_none() {
+            if focused() != button {
+                return;
+            }
+            self.focus_cue();
+        } else if !focus(button) {
+            return;
+        }
+        let gesture = self.search.gesture.get();
+        if valid()
+            && focused() == button
+            && let Some(place) = host.folder_menu(button, screen)
+        {
+            let outcome = host.open_folder(place, || {
+                valid() && focused() == button && self.search.gesture.get() == gesture
+            });
+            if valid() && focused() == button {
+                self.report_folder(place, outcome);
+            }
+        }
+    }
+
     fn context_menu(&self, host: &Host, source: HWND, screen: Option<POINT>) {
         if self.notices.open.get() {
             if self.notices.busy.get() || self.id_of(source).is_some_and(|id| id >= BELL) {
@@ -1080,6 +1136,10 @@ impl Desk {
         let Some(id) = self.id_of(source) else {
             return;
         };
+        if id == SEARCH {
+            self.folder_menu(host, source, screen);
+            return;
+        }
         if let Some(index) = window_index(id) {
             self.panel_menu(host, source, index, screen);
             return;
@@ -1190,7 +1250,7 @@ impl Desk {
         };
         let tile = tile_index(id).is_some();
         let task = window_index(id).is_some();
-        if !tile && !task && !matches!(id, RECEIPT | BOOK) {
+        if !tile && !task && !matches!(id, RECEIPT | BOOK | SEARCH) {
             return false;
         }
         let repeat = repeated(lp);
@@ -1201,7 +1261,7 @@ impl Desk {
             }
             return true;
         }
-        if task {
+        if task || id == SEARCH {
             return false;
         }
         let (view, editing) = self.view();
@@ -1889,11 +1949,24 @@ impl Desk {
         None
     }
 
-    // The custom result list does not capture the mouse. An edge delivered
-    // elsewhere must end its gesture even when the list keeps keyboard focus.
-    pub(super) fn outside_search_edge(&self, receiver: HWND) {
+    // Neither list captures the mouse. An outside edge ends the gesture
+    // even if the list retains keyboard focus. Do not consume the event.
+    pub(super) fn outside_list_edge(&self, receiver: HWND, msg: u32) {
+        if matches!(
+            msg,
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK
+        ) || (msg == WM_RBUTTONUP && receiver != self.control(SEARCH))
+        {
+            self.search.menu_press.take();
+        }
+        if !matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP) {
+            return;
+        }
         if self.search.open.get() && receiver != self.control(RESULTS) {
             self.search.cancel_click();
+        }
+        if self.notices.open.get() && receiver != self.control(FEED) {
+            self.notices.cancel_click();
         }
     }
 
@@ -1902,9 +1975,7 @@ impl Desk {
         if !alive(root) {
             return None;
         }
-        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP) {
-            self.outside_search_edge(root);
-        }
+        self.outside_list_edge(root, msg);
         match msg {
             search::WM_REFRESH_SEARCH => self.resume_search(host),
             WM_COMMAND => {
@@ -2005,11 +2076,47 @@ impl Desk {
             return None;
         }
         let id = self.id_of(c)?;
+        // SendMessage to a child bypasses both the queue and the root.
+        self.outside_list_edge(c, msg);
+        if id == SEARCH
+            && matches!(
+                msg,
+                WM_KILLFOCUS | WM_SHOWWINDOW | WM_CAPTURECHANGED | WM_ENABLE | WM_CONTEXTMENU
+            )
+        {
+            self.search.cancel_click();
+        }
+        // A nested message loop can deliver Esc without passing through Host::dispatch.
+        if matches!(id, QUERY | RESULTS) && msg == WM_KEYDOWN && wp.0 == VK_ESCAPE.0 as usize {
+            let key = MSG {
+                hwnd: c,
+                message: msg,
+                wParam: wp,
+                lParam: lp,
+                ..Default::default()
+            };
+            if self.search_key(host, c, &key) == Some(true) {
+                return Some(LRESULT(0));
+            }
+        }
+        // A normal click moves focus from QUERY to RESULTS before selecting the row.
+        // A focus change during a keyboard read or submission invalidates the action.
+        if id == QUERY
+            && (msg == WM_CANCELMODE
+                || (msg == WM_KILLFOCUS
+                    && (self.search.busy.get() || self.search.reading_selection.get())))
+        {
+            self.search.cancel_click();
+        }
         if id == FEED {
             return self.notice_mouse(host, c, msg, lp);
         }
         if id == RESULTS {
             return self.search_mouse(host, c, msg, lp);
+        }
+        if !TAB_ORDER.contains(&id) {
+            // EDIT and static labels keep their native procedures for remaining input.
+            return None;
         }
         let owner_drawn =
             (RECEIPT..=UNDO).contains(&id) || (TILE_RECEIPT..=WINDOW_BOOK).contains(&id);
@@ -2096,7 +2203,23 @@ impl Desk {
                 }
                 return Some(LRESULT(0));
             }
-            WM_RBUTTONUP if shortcut || tile || window_index(id).is_some() => {
+            WM_RBUTTONDOWN if id == SEARCH => {
+                if !self.workspace.menu_open.get()
+                    && !self.search.open.get()
+                    && self.available(id)
+                    && client_rect(c).is_some_and(|r| contains(r, point(lp)))
+                {
+                    self.search.menu_press.set(Some(host.space_revision()));
+                }
+                return Some(LRESULT(0));
+            }
+            WM_RBUTTONUP if shortcut || tile || id == SEARCH || window_index(id).is_some() => {
+                if id == SEARCH
+                    && (self.search.menu_press.take() != Some(host.space_revision())
+                        || !client_rect(c).is_some_and(|r| contains(r, point(lp))))
+                {
+                    return Some(LRESULT(0));
+                }
                 let mut screen = point(lp);
                 // SAFETY: c is the live receiving child; POINT is stack storage.
                 if unsafe { ClientToScreen(c, &mut screen).as_bool() } {
@@ -2104,7 +2227,7 @@ impl Desk {
                 }
                 return Some(LRESULT(0));
             }
-            WM_CONTEXTMENU if shortcut || tile || window_index(id).is_some() => {
+            WM_CONTEXTMENU if shortcut || tile || id == SEARCH || window_index(id).is_some() => {
                 self.context_menu(host, c, menu_point(lp));
                 return Some(LRESULT(0));
             }

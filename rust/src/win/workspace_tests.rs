@@ -32,6 +32,10 @@ fn desk_from(a: &Host, role: Role) -> HWND {
 }
 
 fn with_desk(test: impl FnOnce(&Host, HWND)) {
+    with_desk_rc(|a, h| test(a, h));
+}
+
+fn with_desk_rc(test: impl FnOnce(&Rc<Host>, HWND)) {
     let a = start();
     let outcome = catch_unwind(AssertUnwindSafe(|| test(&a, desk_from(&a, Receipt))));
     // RED on 03 must also clean up its own hidden test windows.
@@ -510,6 +514,578 @@ fn notices_reject_failed_and_unchanged_settings() {
         press(a, VK_RETURN);
         assert_eq!(own_focus(a), field);
         assert_eq!(writes.get(), 1);
+    });
+}
+
+#[test]
+fn explorer_search_button_menu() {
+    with_desk(|a, h| {
+        let button = available(h, 225);
+        a.menu_choice.set(Some(1));
+        mouse(a, button, WM_RBUTTONDOWN, WM_RBUTTONUP, 2);
+        assert_eq!(a.menu_choice.get(), None, "missing folder menu");
+        assert_request(a, 1);
+        caption(h, 213, "Загрузки: запрос передан");
+        assert_eq!(own_focus(a), button);
+        assert!(!shown(child(h, 226)));
+    });
+}
+
+#[test]
+fn explorer_downloads_by_name() {
+    with_desk(|a, h| {
+        let count = a.activations.get();
+        mouse(a, available(h, 225), WM_LBUTTONDOWN, WM_LBUTTONUP, 1);
+        type_query(a, h, "загрузки");
+        let list = available(h, 227);
+        assert_eq!(
+            send(list, LB_GETCOUNT, 0, 0),
+            1,
+            "missing Downloads destination"
+        );
+        assert!(result_text(h, 0).contains("Загрузки"));
+        assert_eq!(a.activations.get(), count);
+        press(a, VK_ESCAPE);
+        assert_eq!(own_focus(a), available(h, 225));
+    });
+}
+
+// Independent Windows Known Folder IDs: don't derive the oracle from the menu.
+const FOLDERS: [(&str, u128); 4] = [
+    ("Этот компьютер", 0x0ac0837c_bbf8_452a_850d_79d08e667ca7),
+    ("Загрузки", 0x374de290_123f_4565_9164_39c4925e467b),
+    ("Документы", 0xfdd39ad0_238f_46af_adb4_6c85480369c7),
+    ("Сеть", 0xd20beec4_5ca8_4905_ae3b_bf251ea09b53),
+];
+
+fn assert_request(a: &Host, index: usize) {
+    assert_eq!(
+        a.folders.requests.take(),
+        [windows::core::GUID::from_u128(FOLDERS[index].1)],
+        "wrong Shell request"
+    );
+}
+
+#[test]
+fn explorer_exact_destinations() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_F3;
+    with_desk(|a, h| {
+        let count = a.activations.get();
+        let button = available(h, 225);
+        assert!(focus(button));
+        for (i, (name, _)) in FOLDERS.iter().enumerate() {
+            a.menu_choice.set(Some(i as u8));
+            shift_f10(a);
+            assert_request(a, i);
+            assert_eq!(own_focus(a), button);
+            press(a, VK_F3);
+            type_query(a, h, "пРоводник");
+            let list = available(h, 227);
+            assert_eq!(send(list, LB_GETCOUNT, 0, 0), 4);
+            assert_eq!(result_text(h, i), format!("{name} · Проводник"));
+            for _ in 0..i {
+                press(a, VK_DOWN);
+            }
+            assert_eq!(send(list, LB_GETCURSEL, 0, 0), i as isize);
+            assert!(a.folders.requests.borrow().is_empty());
+            key(a, VK_RETURN, WM_KEYDOWN, false);
+            key(a, VK_RETURN, WM_KEYDOWN, true);
+            key(a, VK_RETURN, WM_KEYUP, false);
+            assert_request(a, i);
+            assert_eq!(send(list, LB_GETCURSEL, 0, 0), i as isize);
+            assert_eq!(own_focus(a), available(h, 226));
+            press(a, VK_ESCAPE);
+            assert_eq!(own_focus(a), button);
+        }
+        assert_eq!(a.activations.get(), count);
+    });
+}
+
+#[test]
+fn explorer_failure_keeps_context() {
+    use super::explorer::Outcome::*;
+    use windows::Win32::UI::Controls::{
+        EM_GETMODIFY, EM_GETSEL, EM_REPLACESEL, EM_SETSEL, EM_UNDO,
+    };
+    with_desk(|a, h| {
+        let writes = watch_writes(a, true);
+        let book = a.entry(Book).unwrap();
+        let edit = child(book.h, 105);
+        let original = get_text(edit);
+        send(edit, EM_SETSEL, 0, 0);
+        send(edit, EM_REPLACESEL, 1, w!("Правка ").as_ptr() as isize);
+        send(edit, EM_SETSEL, 1, 4);
+        let selection = send(edit, EM_GETSEL, 0, 0);
+        click(h, 225);
+        type_query(a, h, "сеть ");
+        let input = available(h, 226);
+        let list = available(h, 227);
+        send(input, EM_SETSEL, 1, 3);
+        let caret = send(input, EM_GETSEL, 0, 0);
+        for (outcome, text) in [
+            (Denied, "Сеть: доступ запрещён"),
+            (Unavailable, "Сеть: недоступно"),
+            (Unconfirmed, "Сеть: нет подтверждения"),
+            (Accepted, "Сеть: запрос передан"),
+        ] {
+            a.folders.outcome.set(Some(outcome));
+            press(a, VK_RETURN);
+            assert_request(a, 3);
+            caption(h, 213, text);
+            assert_eq!(own_focus(a), input);
+            assert_eq!(get_text(input), "сеть ");
+            assert_eq!(send(input, EM_GETSEL, 0, 0), caret);
+            assert_eq!(send(list, LB_GETCURSEL, 0, 0), 0);
+            assert!(a.live(&book) && child(book.h, 105) == edit);
+            assert_eq!(get_text(edit), format!("Правка {original}"));
+            assert_eq!(send(edit, EM_GETSEL, 0, 0), selection);
+            assert_ne!(send(edit, EM_GETMODIFY, 0, 0), 0);
+        }
+        assert_eq!(writes.get(), 0);
+        assert_ne!(send(edit, EM_UNDO, 0, 0), 0);
+        assert_eq!(get_text(edit), original);
+    });
+}
+
+#[test]
+fn explorer_stale_selection() {
+    use windows::Win32::UI::Controls::EM_SETSEL;
+    with_desk(|a, h| {
+        click(h, 225);
+        type_query(a, h, "загрузки");
+        let input = available(h, 226);
+        let list = available(h, 227);
+        a.folders.preparing.set(Some(|a| {
+            let input = available(a.root(Desk), 226);
+            send(input, EM_SETSEL, 0, -1);
+            send(input, WM_CLEAR, 0, 0);
+        }));
+        press(a, VK_RETURN);
+        assert_eq!(get_text(input), "");
+        assert!(result_text(h, 0).starts_with("Квитанция"));
+        assert!(
+            a.folders.requests.borrow().is_empty(),
+            "stale folder request"
+        );
+        type_query(a, h, "загрузки");
+        queue(a, list, WM_LBUTTONDOWN, 1, INSIDE);
+        send(h, WM_LBUTTONUP, 0, INSIDE);
+        queue(a, list, WM_LBUTTONUP, 0, INSIDE);
+        assert!(a.folders.requests.borrow().is_empty());
+        mouse(a, list, WM_LBUTTONDOWN, WM_LBUTTONUP, 1);
+        assert_request(a, 1);
+    });
+}
+
+#[test]
+fn explorer_focus_loss_cancels_press() {
+    with_desk(|a, h| {
+        let button = available(h, 225);
+        assert!(focus(button));
+        a.menu_choice.set(Some(0));
+        queue(a, button, WM_RBUTTONDOWN, 2, INSIDE);
+        assert!(focus(available(h, 202)));
+        queue(a, button, WM_RBUTTONUP, 0, INSIDE);
+        assert!(a.folders.requests.borrow().is_empty(), "menu survived blur");
+        assert_eq!(a.menu_choice.get(), Some(0));
+        mouse(a, button, WM_RBUTTONDOWN, WM_RBUTTONUP, 2);
+        assert_request(a, 0);
+    });
+}
+
+#[test]
+fn explorer_cancel_during_preparation() {
+    with_desk(|a, h| {
+        let button = available(h, 225);
+        a.menu_choice.set(Some(3));
+        a.folders.preparing.set(Some(|a| {
+            send(a.root(Desk), WM_CANCELMODE, 0, 0);
+        }));
+        mouse(a, button, WM_RBUTTONDOWN, WM_RBUTTONUP, 2);
+        assert!(a.folders.preparing.get().is_none());
+        assert!(
+            a.folders.requests.borrow().is_empty(),
+            "late cancellation ignored"
+        );
+        a.menu_choice.set(Some(3));
+        shift_f10(a);
+        assert_request(a, 3);
+    });
+}
+
+#[test]
+fn explorer_menu_cancellation() {
+    with_desk(|a, h| {
+        let button = available(h, 225);
+        assert!(focus(button));
+        shift_f10(a);
+        assert_eq!(own_focus(a), button);
+        a.folders.menu.set(Some(|a| {
+            send(a.root(Desk), WM_CANCELMODE, 0, 0);
+        }));
+        a.menu_choice.set(Some(3));
+        shift_f10(a);
+        assert!(
+            a.folders.requests.borrow().is_empty(),
+            "menu survived cancellation"
+        );
+        a.menu_choice.set(Some(4));
+        shift_f10(a);
+        assert_eq!(a.menu_choice.get(), None);
+        a.menu_choice.set(Some(2));
+        queue(a, button, WM_RBUTTONDOWN, 2, INSIDE);
+        send(h, WM_CANCELMODE, 0, 0);
+        queue(a, button, WM_RBUTTONUP, 0, INSIDE);
+        assert_eq!(a.menu_choice.get(), Some(2));
+        a.folders.menu.set(Some(|a| {
+            assert!(focus(available(a.root(Desk), 202)));
+        }));
+        shift_f10(a);
+        assert_eq!(own_focus(a), available(h, 202));
+        assert!(
+            a.folders.requests.borrow().is_empty(),
+            "cancelled folder menu acted"
+        );
+        a.menu_choice.set(Some(2));
+        mouse(a, button, WM_RBUTTONDOWN, WM_RBUTTONUP, 2);
+        assert_request(a, 2);
+    });
+}
+
+#[test]
+fn explorer_mouse_from_unfiltered_list() {
+    with_desk(|a, h| {
+        mouse(a, available(h, 225), WM_LBUTTONDOWN, WM_LBUTTONUP, 1);
+        let list = available(h, 227);
+        assert_eq!(send(list, LB_GETCURSEL, 0, 0), 0);
+        assert!(result_text(h, 0).starts_with("Квитанция"));
+        for (i, (title, _)) in FOLDERS.iter().enumerate() {
+            let mut r = RECT::default();
+            assert!(send(list, LB_GETITEMRECT, i + 2, (&raw mut r) as isize) >= 0);
+            let mut bounds = RECT::default();
+            // SAFETY: own list and writable rectangle.
+            unsafe { GetClientRect(list, &mut bounds) }.unwrap();
+            assert!(
+                r.top >= 0 && r.bottom <= bounds.bottom,
+                "folder off screen: {title}"
+            );
+            assert!(result_text(h, i + 2).starts_with(title));
+            let point = 4 | (((r.top + r.bottom) as isize / 2) << 16);
+            queue(a, list, WM_LBUTTONDOWN, 1, point);
+            assert!(a.folders.requests.borrow().is_empty());
+            queue(a, list, WM_LBUTTONUP, 0, point);
+            assert_request(a, i);
+            assert_eq!(own_focus(a), list);
+            assert_eq!(send(list, LB_GETCURSEL, 0, 0), (i + 2) as isize);
+        }
+        press(a, VK_ESCAPE);
+        click(h, 225);
+        type_query(a, h, "\\\\server\\share");
+        assert_eq!(send(list, LB_GETCOUNT, 0, 0), 0);
+        press(a, VK_RETURN);
+        assert!(a.folders.requests.borrow().is_empty());
+    });
+}
+
+#[test]
+fn explorer_escape_before_submit() {
+    escape_before_submit(|a| press(a, VK_ESCAPE), "Esc submitted folder");
+}
+
+#[test]
+fn explorer_route_escape_before_submit() {
+    escape_before_submit(
+        |a| {
+            // dispatch() would let the child's direct handler mask a route failure.
+            let esc = MSG {
+                hwnd: own_focus(a),
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_ESCAPE.0 as usize),
+                lParam: LPARAM(1),
+                ..Default::default()
+            };
+            assert!(a.route(&esc), "Esc fell through route");
+        },
+        "routed Esc submitted folder",
+    );
+}
+
+#[test]
+fn explorer_direct_escape_before_submit() {
+    escape_before_submit(
+        |a| {
+            send(own_focus(a), WM_KEYDOWN, VK_ESCAPE.0 as usize, 1);
+        },
+        "direct Esc submitted folder",
+    );
+}
+
+fn escape_before_submit(cancel: fn(&Host), reason: &str) {
+    with_desk(|a, h| {
+        for from_list in [false, true] {
+            click(h, 225);
+            type_query(a, h, "сеть");
+            if from_list {
+                press(a, VK_TAB);
+            }
+            assert_eq!(
+                own_focus(a),
+                available(h, if from_list { 227 } else { 226 })
+            );
+            a.folders.preparing.set(Some(cancel));
+            press(a, VK_RETURN);
+            assert!(a.folders.preparing.get().is_none());
+            assert!(
+                a.folders.requests.borrow().is_empty(),
+                "{reason}: from_list={from_list}"
+            );
+            assert_eq!(own_focus(a), available(h, 225));
+            assert!(!shown(child(h, 226)) && !shown(child(h, 227)));
+            click(h, 225);
+            type_query(a, h, "сеть");
+            press(a, VK_RETURN);
+            assert_request(a, 3);
+            press(a, VK_ESCAPE);
+        }
+    });
+}
+
+fn first_selection(a: &Host, list: HWND, interrupt: impl FnOnce() -> bool + 'static) {
+    thread_local! {
+        static OLD: Cell<WNDPROC> = const { Cell::new(None) };
+        static ONCE: Cell<Option<Box<dyn FnOnce() -> bool>>> = const { Cell::new(None) };
+        static FIRED: Cell<bool> = const { Cell::new(false) };
+    }
+    unsafe extern "system" fn hop(c: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if msg == LB_GETCURSEL
+            && let Some(interrupt) = ONCE.take()
+        {
+            FIRED.set(catch_unwind(AssertUnwindSafe(interrupt)).unwrap_or(false));
+        }
+        unsafe { CallWindowProcW(OLD.get(), c, msg, w, l) }
+    }
+    let hook = hop as *const () as isize;
+    let old = unsafe { SetWindowLongPtrW(list, GWLP_WNDPROC, hook) };
+    assert_ne!(old, 0);
+    OLD.set(unsafe { std::mem::transmute::<isize, WNDPROC>(old) });
+    ONCE.set(Some(Box::new(interrupt)));
+    let outcome = catch_unwind(AssertUnwindSafe(|| press(a, VK_RETURN)));
+    let restored = unsafe { SetWindowLongPtrW(list, GWLP_WNDPROC, old) };
+    ONCE.take();
+    OLD.set(None);
+    let fired = FIRED.replace(false);
+    assert_eq!(restored, hook);
+    if let Err(panic) = outcome {
+        resume_unwind(panic);
+    }
+    assert!(fired, "first selection injection failed");
+}
+
+#[test]
+fn explorer_nested_enter_repeat() {
+    with_desk_rc(|a, h| {
+        for from_list in [false, true] {
+            click(h, 225);
+            type_query(a, h, "проводник");
+            press(a, VK_DOWN);
+            if from_list {
+                press(a, VK_TAB);
+            }
+            let source = available(h, if from_list { 227 } else { 226 });
+            let list = available(h, 227);
+            for cancel in [false, true] {
+                assert_eq!(own_focus(a), source);
+                assert_eq!(send(list, LB_GETCURSEL, 0, 0), 1);
+                let app = Rc::clone(a);
+                first_selection(a, list, move || {
+                    if own_focus(&app) != source {
+                        return false;
+                    }
+                    key(&app, VK_RETURN, WM_KEYDOWN, true);
+                    if !app.folders.requests.borrow().is_empty() || own_focus(&app) != source {
+                        return false;
+                    }
+                    if cancel {
+                        press(&app, VK_ESCAPE);
+                    }
+                    true
+                });
+                if cancel {
+                    assert!(a.folders.requests.borrow().is_empty(), "repeat masked Esc");
+                    assert_eq!(own_focus(a), available(h, 225));
+                    assert!(!shown(child(h, 226)) && !shown(child(h, 227)));
+                } else {
+                    assert_eq!(
+                        a.folders.requests.borrow().len(),
+                        1,
+                        "nested repeat lost or duplicated Enter"
+                    );
+                    assert_request(a, 1);
+                    assert_eq!(get_text(available(h, 226)), "проводник");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn explorer_early_query_blur() {
+    with_desk(|a, h| {
+        click(h, 225);
+        type_query(a, h, "документы");
+        let input = available(h, 226);
+        let list = available(h, 227);
+        let button = available(h, 202);
+        let status = get_text(child(h, 213));
+        assert_eq!(own_focus(a), input);
+        first_selection(a, list, move || {
+            (unsafe { GetFocus() } == input)
+                && focus(button)
+                && unsafe { GetFocus() } == button
+                && focus(input)
+                && unsafe { GetFocus() } == input
+        });
+        assert_eq!(own_focus(a), input);
+        assert_eq!(a.active(), Some(Desk));
+        assert!(
+            a.folders.requests.borrow().is_empty(),
+            "early blur revived folder"
+        );
+        assert_eq!(get_text(child(h, 213)), status);
+        assert_eq!(get_text(input), "документы");
+        assert_eq!(send(list, LB_GETCURSEL, 0, 0), 0);
+        press(a, VK_RETURN);
+        assert_request(a, 2);
+    });
+}
+
+#[test]
+fn explorer_query_focus_roundtrip() {
+    with_desk(|a, h| {
+        click(h, 225);
+        type_query(a, h, "документы");
+        let input = available(h, 226);
+        let status = get_text(child(h, 213));
+        assert_eq!(own_focus(a), input);
+        a.folders.preparing.set(Some(|a| {
+            let h = a.root(Desk);
+            let button = available(h, 202);
+            assert!(focus(button));
+            assert_eq!(own_focus(a), button);
+            assert!(focus(available(h, 226)));
+        }));
+        press(a, VK_RETURN);
+        assert!(a.folders.preparing.get().is_none());
+        assert_eq!(own_focus(a), input);
+        assert_eq!(a.active(), Some(Desk));
+        assert!(
+            a.folders.requests.borrow().is_empty(),
+            "query blur revived folder"
+        );
+        assert_eq!(get_text(child(h, 213)), status);
+        assert_eq!(get_text(input), "документы");
+        press(a, VK_RETURN);
+        assert_request(a, 2);
+    });
+}
+
+#[test]
+fn explorer_cancel_is_not_failure() {
+    with_desk(|a, h| {
+        let button = available(h, 225);
+        assert!(focus(button));
+        let status = get_text(child(h, 213));
+        let cancel: fn(&Host) = |a| {
+            send(a.root(Desk), WM_CANCELMODE, 0, 0);
+        };
+        for in_menu in [true, false] {
+            if in_menu {
+                a.folders.menu.set(Some(cancel));
+            } else {
+                a.folders.preparing.set(Some(cancel));
+            }
+            a.menu_choice.set(Some(1));
+            shift_f10(a);
+            assert!(a.folders.menu.get().is_none() && a.folders.preparing.get().is_none());
+            assert!(a.folders.requests.borrow().is_empty());
+            assert_eq!(own_focus(a), button);
+            assert_eq!(
+                get_text(child(h, 213)),
+                status,
+                "cancel reported as failure"
+            );
+        }
+        a.menu_choice.set(Some(1));
+        a.folders
+            .outcome
+            .set(Some(super::explorer::Outcome::Unavailable));
+        shift_f10(a);
+        assert_request(a, 1);
+        caption(h, 213, "Загрузки: недоступно");
+        click(h, 225);
+        type_query(a, h, "сеть");
+        let hint = get_text(child(h, 213));
+        a.folders.preparing.set(Some(cancel));
+        press(a, VK_RETURN);
+        assert!(a.folders.preparing.get().is_none());
+        assert!(a.folders.requests.borrow().is_empty());
+        assert_eq!(
+            get_text(child(h, 213)),
+            hint,
+            "search cancel reported as failure"
+        );
+        press(a, VK_RETURN);
+        assert_request(a, 3);
+    });
+}
+
+#[test]
+fn explorer_menu_escape_before_submit() {
+    with_desk(|a, h| {
+        let button = available(h, 225);
+        assert!(focus(button));
+        let status = get_text(child(h, 213));
+        a.folders.preparing.set(Some(|a| press(a, VK_ESCAPE)));
+        a.menu_choice.set(Some(0));
+        shift_f10(a);
+        assert!(a.folders.preparing.get().is_none());
+        assert!(
+            a.folders.requests.borrow().is_empty(),
+            "menu Esc submitted folder"
+        );
+        assert_eq!(own_focus(a), button);
+        assert_eq!(get_text(child(h, 213)), status);
+        a.menu_choice.set(Some(0));
+        shift_f10(a);
+        assert_request(a, 0);
+    });
+}
+
+#[test]
+fn explorer_lookup_failure_never_submits() {
+    use windows::core::HRESULT;
+    with_desk(|a, h| {
+        click(h, 225);
+        type_query(a, h, "загрузки");
+        let input = available(h, 226);
+        for (error, expected) in [
+            (5, "доступ запрещён"),
+            (3, "недоступно"),
+            (31, "нет подтверждения"),
+        ] {
+            a.folders.lookup_error.set(Some(HRESULT::from_win32(error)));
+            press(a, VK_RETURN);
+            assert!(
+                a.folders.requests.borrow().is_empty(),
+                "submitted after lookup failure"
+            );
+            assert!(a.folders.lookup_error.get().is_none());
+            caption(h, 213, &format!("Загрузки: {expected}"));
+            assert_eq!(own_focus(a), input);
+            assert_eq!(get_text(input), "загрузки");
+        }
+        press(a, VK_RETURN);
+        assert_request(a, 1);
     });
 }
 
