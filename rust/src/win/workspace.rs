@@ -10,6 +10,7 @@ pub(super) const WINDOW_RECEIPT: i32 = 220;
 pub(super) const WINDOW_BOOK: i32 = 221;
 pub(super) const WORKSPACE_LABEL: i32 = 222;
 pub(super) const WINDOWS_LABEL: i32 = 223;
+pub(super) const SPACES: i32 = 224;
 
 const ROLES: [Role; 2] = [Role::Receipt, Role::Book];
 
@@ -41,10 +42,11 @@ pub(super) struct Workspace {
     pub(super) selected: Cell<Option<i32>>,
     tile_visibility: Cell<[bool; 2]>,
     tile_serial: Cell<u64>,
-    menu_open: Cell<bool>,
+    pub(super) menu_open: Cell<bool>,
     pub(super) epochs: Cell<[Option<u64>; 2]>,
     pub(super) origin: Cell<Option<(i32, u64)>>,
     mouse: Cell<Option<PanelPress>>,
+    right: Cell<Option<PanelPress>>,
     key: Cell<Option<PanelPress>>,
     dispatch: Cell<Option<PanelPress>>,
 }
@@ -58,6 +60,7 @@ impl Workspace {
         self.epochs.set([None; 2]);
         self.origin.set(None);
         self.mouse.set(None);
+        self.right.set(None);
         self.key.set(None);
         self.dispatch.set(None);
     }
@@ -78,10 +81,17 @@ impl Desk {
                 "Ярлыки рабочего стола",
                 SS_NOPREFIX,
             ),
+            (SEARCH, "BUTTON", "Поиск", WS_TABSTOP.0 | BS_NOTIFY as u32),
             (WINDOWS_LABEL, "STATIC", "Открытые окна", SS_NOPREFIX),
+            (
+                SPACES,
+                "BUTTON",
+                "Столы: 1",
+                WS_TABSTOP.0 | BS_NOTIFY as u32,
+            ),
         ] {
             let c = make_child(root, id, class, title, style, 0);
-            if !alive(c) || (id < WORKSPACE_LABEL && !subclass(c)) {
+            if !alive(c) || (!(WORKSPACE_LABEL..SPACES).contains(&id) && !subclass(c)) {
                 return false;
             }
             show(c, false);
@@ -92,10 +102,16 @@ impl Desk {
     pub(super) fn layout_workspace(
         &self,
         token: (HWND, u64),
-        extra: [RECT; 8],
+        extra: [RECT; 10],
         editing: bool,
         shortcuts: [bool; 2],
     ) -> bool {
+        if self.notices.open.get() {
+            return self.layout_notices(token);
+        }
+        if self.search.open.get() {
+            return self.layout_search(token);
+        }
         let mut ok = true;
         for (slot, rect) in extra.into_iter().enumerate() {
             if !self.ready_for(token) {
@@ -139,9 +155,18 @@ impl Desk {
             return false;
         }
         let label = self.control(WORKSPACE_LABEL);
+        let width = extra[6].right - extra[6].left;
         set_text(
             label,
-            if shortcuts.contains(&true) {
+            if width < px(64, self.dpi.get()) {
+                "Стол"
+            } else if width < px(176, self.dpi.get()) {
+                if shortcuts.contains(&true) {
+                    "Ярлыки"
+                } else {
+                    "Пусто"
+                }
+            } else if shortcuts.contains(&true) {
                 "Ярлыки рабочего стола"
             } else {
                 "Нет ярлыков на столе"
@@ -149,6 +174,10 @@ impl Desk {
         );
         if self.ready_for(token) {
             show(label, has_slot(WORKSPACE_LABEL));
+        }
+        if self.ready_for(token) {
+            show(self.control(SPACES), has_slot(SPACES));
+            show(self.control(SEARCH), has_slot(SEARCH));
         }
         ok
     }
@@ -171,10 +200,29 @@ impl Desk {
             return;
         }
         // Minimized entries are still live. Take copies before calling any control.
-        let epochs = ROLES.map(|role| host.entry(role).filter(|e| host.live(e)).map(|e| e.epoch));
+        let epochs = ROLES.map(|role| {
+            host.entry(role)
+                .filter(|e| host.live(e) && host.here(e))
+                .map(|e| e.epoch)
+        });
+        set_text(
+            self.control(SPACES),
+            &format!("Столы: {}", host.space_number()),
+        );
+        if !self.ready_for(token) {
+            return;
+        }
         if self.workspace.epochs.replace(epochs) != epochs {
             let current =
                 |press: PanelPress| self.workspace.epochs.get()[press.index] == Some(press.epoch);
+            if self
+                .workspace
+                .right
+                .get()
+                .is_some_and(|press| !current(press))
+            {
+                self.workspace.right.take();
+            }
             if self
                 .workspace
                 .key
@@ -205,7 +253,7 @@ impl Desk {
     }
 
     pub(super) fn present_windows(&self, token: (HWND, u64)) {
-        if !self.ready_for(token) {
+        if !self.ready_for(token) || self.search.open.get() || self.notices.open.get() {
             return;
         }
         let extra = self.plan.borrow().extra;
@@ -305,10 +353,12 @@ impl Desk {
         }
     }
 
-    pub(super) fn tile_at(&self, p: POINT) -> Option<i32> {
-        [TILE_RECEIPT, TILE_BOOK].into_iter().find(|&id| {
-            self.available(id) && contains(child_box(self.root.get(), self.control(id)), p)
-        })
+    pub(super) fn workspace_at(&self, p: POINT) -> Option<i32> {
+        [TILE_RECEIPT, TILE_BOOK, WINDOW_RECEIPT, WINDOW_BOOK]
+            .into_iter()
+            .find(|&id| {
+                self.available(id) && contains(child_box(self.root.get(), self.control(id)), p)
+            })
     }
 
     pub(super) fn tile_command(&self, host: &Host, id: i32, code: u32) {
@@ -379,7 +429,7 @@ impl Desk {
                 && !self.placing.get()
                 && !self.publishing.get()
         };
-        if !same_tile() || self.workspace.menu_open.replace(true) {
+        if !same_tile() {
             return;
         }
         if screen.is_none() {
@@ -396,7 +446,6 @@ impl Desk {
         if !self.ready_for(token) {
             return;
         }
-        self.workspace.menu_open.set(false);
         if !same_tile() {
             return;
         }
@@ -469,6 +518,99 @@ impl Desk {
         true
     }
 
+    pub(super) fn panel_menu(
+        &self,
+        host: &Host,
+        source: HWND,
+        index: usize,
+        screen: Option<POINT>,
+    ) {
+        use super::super::host::TaskAction;
+        let token = self.token();
+        let id = WINDOW_RECEIPT + index as i32;
+        let Some(doc) = host.entry(ROLES[index]) else {
+            return;
+        };
+        let minimized = host.minimized(&doc);
+        let paired = host.paired();
+        let revision = host.space_revision();
+        // Focus changes and TrackPopupMenu can both dispatch nested window messages.
+        let current = || {
+            self.ready_for(token)
+                && !self.placing.get()
+                && !self.publishing.get()
+                && self.drag.get().is_none()
+                && self.control(id) == source
+                && self.panel_epoch(id, source) == Some(doc.epoch)
+                && !host.changing.get()
+                && !host.opening.get()
+                && !host.closing.get()
+                && host.active() == Some(Role::Desk)
+                && host.live(&doc)
+                && host.here(&doc)
+                && host.space_revision() == revision
+                && host.minimized(&doc) == minimized
+                && host.paired() == paired
+        };
+        if !current() || self.workspace.mouse.get().is_some() {
+            return;
+        }
+        self.cancel_press();
+        if screen.is_none() {
+            self.focus_cue();
+        }
+        if !current() || !focus(source) || !current() {
+            return;
+        }
+        let Some(action) = host.task_menu(source, screen, minimized, paired) else {
+            return;
+        };
+        if !current() {
+            if self.ready_for(token) && !self.view().1 {
+                self.status("Состояние окна изменилось. Выберите окно снова.");
+            }
+            return;
+        }
+        let ok = match action {
+            TaskAction::Show => {
+                self.panel_key_click(id, source, doc.epoch);
+                return;
+            }
+            TaskAction::Minimize => host.minimize_task(&doc),
+            TaskAction::Close => host.close(&doc),
+            TaskAction::Move(slot) => host.move_window(&doc, slot),
+        };
+        if !self.ready_for(token) || host.active() != Some(Role::Desk) {
+            return;
+        }
+        if let TaskAction::Move(slot) = action
+            && ok
+            && self.available(SPACES)
+        {
+            focus(self.control(SPACES));
+            if self.ready_for(token) {
+                self.status(&format!("Окно на столе {}.", slot + 1));
+            }
+            return;
+        }
+        if host.live(&doc) && self.control(id) == source && self.available(id) {
+            focus(source);
+        }
+        if self.ready_for(token) {
+            self.status(if !ok {
+                match action {
+                    TaskAction::Close => "Не удалось закрыть окно. Повторите действие.",
+                    TaskAction::Move(_) => "Не удалось перенести окно. Повторите действие.",
+                    _ => "Не удалось свернуть окно. Повторите действие.",
+                }
+            } else if self.view().1 {
+                PREVIEW
+            } else {
+                ""
+            });
+        }
+    }
+
     fn panel_press(&self, id: i32, c: HWND) -> Option<PanelPress> {
         let index = window_index(id)?;
         let epoch = self.workspace.epochs.get()[index]?;
@@ -489,6 +631,7 @@ impl Desk {
 
     pub(super) fn cancel_panel_key(&self) {
         self.workspace.key.take();
+        self.workspace.right.take();
     }
 
     pub(super) fn release_panel_key(&self, c: HWND) -> Option<u64> {
@@ -558,8 +701,37 @@ impl Desk {
         wp: WPARAM,
         lp: LPARAM,
     ) -> Option<LRESULT> {
+        if matches!(
+            msg,
+            WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_LBUTTONDOWN | WM_CONTEXTMENU
+        ) {
+            self.workspace.right.take();
+        }
         let index = window_index(id)?;
+        if matches!(
+            msg,
+            WM_CANCELMODE | WM_CAPTURECHANGED | WM_KILLFOCUS | WM_SHOWWINDOW
+        ) && self.workspace.right.get().is_some_and(|p| p.hwnd == c)
+        {
+            self.workspace.right.take();
+        }
         match msg {
+            WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
+                if !self.workspace.menu_open.get() && self.workspace.mouse.get().is_none() {
+                    self.workspace.right.set(self.panel_press(id, c));
+                }
+                return Some(LRESULT(0));
+            }
+            WM_RBUTTONUP => {
+                // A new document can occupy the same slot between down and up.
+                let matched = self.workspace.right.take().is_some_and(|p| {
+                    p.index == index && p.hwnd == c && self.panel_epoch(id, c) == Some(p.epoch)
+                });
+                if !matched || !client_rect(c).is_some_and(|r| contains(r, point(lp))) {
+                    return Some(LRESULT(0));
+                }
+                // Fall through to the shared screen-coordinate menu path.
+            }
             BM_CLICK => {
                 let Some(press) = self.panel_press(id, c) else {
                     return Some(LRESULT(0));

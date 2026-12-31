@@ -98,12 +98,15 @@ impl Host {
         self.pair.borrow().active()
     }
     pub fn refresh_pair(&self, notice: Option<&str>) {
-        let both = self.entry(Receipt).is_some() && self.entry(Book).is_some();
+        let open = self.entry(Receipt).is_some() && self.entry(Book).is_some();
+        let both = open && self.same_space();
         let active = self.paired();
         let text = notice.unwrap_or(if active {
             "Окна временно расположены рядом."
         } else if both {
             "Окна открыты отдельно."
+        } else if open {
+            "Окна на разных столах."
         } else {
             "Второе окно закрыто."
         });
@@ -166,7 +169,7 @@ impl Host {
         }
         Some(placed)
     }
-    fn restore_pair(&self, closing: Option<Role>) -> bool {
+    pub(super) fn restore_pair(&self, closing: Option<Role>) -> bool {
         // Transaction is owned locally while calls to the OS re-enter WndProc.
         let mut tx: Pair<State> = self.pair.take();
         let Some([a, b]) = tx.saved().copied() else {
@@ -219,6 +222,7 @@ impl Host {
     }
     pub fn pair_command(&self, origin: Role, restore: bool) -> bool {
         if origin == Desk
+            || self.remote_documents()
             || self.opening.get()
             || self.closing.get()
             || restore != self.paired()

@@ -243,6 +243,9 @@ impl Preferences {
     pub fn editing(&self) -> bool {
         self.draft.is_some()
     }
+    pub fn changed(&self) -> bool {
+        self.draft.is_some_and(|draft| draft != self.saved)
+    }
     pub fn begin(&mut self) -> bool {
         if self.editing() {
             return false;

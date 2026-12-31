@@ -114,6 +114,38 @@ fn render_child(root: HWND, c: HWND, dc: HDC) -> bool {
             }
             let param = LPARAM((&mut draw as *mut DRAWITEMSTRUCT) as isize);
             SendMessageW(root, WM_DRAWITEM, Some(WPARAM(id as usize)), Some(param)).0 == 1
+        } else if id == 226 && child(root, 226) == c {
+            // Diagnostic representation, not evidence of native EDIT painting.
+            // Hidden EDIT can leave WM_PRINT entirely blank. Only read the
+            // search query (never a document); the caller restores the DC.
+            let b = child_box(root, c);
+            let mut r = RECT {
+                right: b.right - b.left,
+                bottom: b.bottom - b.top,
+                ..Default::default()
+            };
+            if FillRect(dc, &r, GetSysColorBrush(COLOR_WINDOW)) == 0
+                || FrameRect(dc, &r, GetSysColorBrush(COLOR_WINDOWTEXT)) == 0
+            {
+                return false;
+            }
+            let font = SendMessageW(c, WM_GETFONT, None, None).0;
+            if font == 0 || SelectObject(dc, HGDIOBJ(font as *mut _)).is_invalid() {
+                return false;
+            }
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
+            let query = get_text(c);
+            let mut text: Vec<u16> = query.encode_utf16().collect();
+            r.left += 4;
+            r.right -= 4;
+            text.is_empty()
+                || DrawTextW(
+                    dc,
+                    &mut text,
+                    &mut r,
+                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+                ) > 0
         } else {
             let flags = PRF_CLIENT | PRF_ERASEBKGND | PRF_NONCLIENT | PRF_CHILDREN;
             SendMessageW(

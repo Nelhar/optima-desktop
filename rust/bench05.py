@@ -227,7 +227,7 @@ def summarize(runner, rows, case, comparison, valid_environment):
             'metrics': metrics, 'core_metrics_missing_pairs': missing, 'core_metrics_requiring_review': review}
 
 
-def resource_cycles(runner, api, exe, route, work, env_block, stderr_path, log):
+def resource_cycles(runner, api, exe, route, work, env_block, stderr_path, log, *, memory=False):
     # Same detached job and handle allow-list as capture(); OP04 additionally
     # needs a writable stdin and more than one framed reply. No HWNDs or screen.
     D, H, S, P = (runner[k] for k in ('D', 'H', 'S', 'P'))
@@ -360,6 +360,12 @@ def resource_cycles(runner, api, exe, route, work, env_block, stderr_path, log):
                 time.sleep(.005)
             raise ValueError('GDI/USER/handle sample did not settle')
 
+        def snapshot():
+            data = api.memory(process.value)
+            require(all(data.get(k, 0) > 0 for k in ('working_set_bytes', 'private_bytes',
+                        'os_peak_working_set_bytes', 'os_peak_commit_bytes')), 'Missing live memory counters')
+            return data
+
         desk = frame(0, False)
         settings_click = f'click 80 {dims[1] - 24}'
         baseline = after = None
@@ -367,12 +373,16 @@ def resource_cycles(runner, api, exe, route, work, env_block, stderr_path, log):
         first_edit = first_return = None
         for i in range(CYCLE_WARMUP + CYCLES):
             edit = step(2 * i, settings_click, True)
+            if memory:
+                open_memory = snapshot()
             returned = step(2 * i + 1, 'key esc', False)
             require(edit != desk and returned != edit, 'OP04 settings did not open/close')
             counts = resources()
             record = {'route': route, 'pid': proc.pid, 'cycle': i + 1, 'returned_revision': 2 * i + 2,
                       'warmup': i < CYCLE_WARMUP, 'frame_px': dims, 'edit_sha256': edit,
                       'return_sha256': returned, 'counters': counts}
+            if memory:
+                record.update(settings_memory=open_memory, return_memory=snapshot())
             log.write(json.dumps(record, allow_nan=False) + '\n')
             log.flush()
             if i == CYCLE_WARMUP - 1:
@@ -555,10 +565,39 @@ def verify_records(runner, streams, records):
         require(runner['fingerprint'](streams[key], path, record['sha256']) == record, f'Input changed: {path}')
 
 
+def cycles_only(runner, api, dest, env, exe, inputs, verify, palette):
+    work = checked(dest / 'work', 'dir')
+    block = C.create_unicode_buffer('\0'.join(f'{k}={env[k]}' for k in sorted(env)) + '\0')
+    report = dict(scope='hidden-settings', warmup=CYCLE_WARMUP, cycles=CYCLES,
+                  inputs=inputs, routes={})
+    runner['write_json'](dest / 'plan.json', dict(report, routes=['gdi', 'glass']))
+    for route in ('gdi', 'glass'):
+        require(not any(checked(work, 'dir').iterdir()), 'Unexpected work files')
+        log_path = dest / f'{route}.jsonl'
+        with log_path.open('x', encoding='utf-8', newline='\n') as log:
+            result = resource_cycles(runner, api, exe, route, work, block,
+                                     dest / f'{route}.stderr', log, memory=True)
+        require(not any(checked(work, 'dir').iterdir()), 'Host left files')
+        rows = [json.loads(line) for line in log_path.read_text(encoding='utf-8').splitlines()]
+        require(len(rows) == CYCLE_WARMUP + CYCLES, 'Incomplete cycles')
+        initial = rows[CYCLE_WARMUP - 1]['return_memory']
+        final = rows[-1]['return_memory']
+        result['object_counts_status'] = result.pop('status')
+        result['after_warmup_bytes'] = initial
+        result['last_return_bytes'] = final
+        result['return_delta_bytes'] = {k: final[k] - initial[k] for k in ('private_bytes', 'working_set_bytes')}
+        report['routes'][route] = result
+        verify()
+        require(api.palette() == palette, 'Palette changed')
+    runner['write_json'](dest / 'summary.json', report)
+    return int(any(r['object_counts_status'] != 'no_net_growth' for r in report['routes'].values()))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument('--cache', required=True, help='12 lowercase hex digits of the Native 05 release cache')
-    parser.add_argument('--sha', required=True, help='independently verified SHA-256 of Native 05 checks, not GUI')
+    parser.add_argument('--cache', required=True, help='12 lowercase hex digits of the release cache')
+    parser.add_argument('--sha', required=True, help='independently verified SHA-256 of checks, not GUI')
+    parser.add_argument('--cycles-only', action='store_true', help='candidate only: hidden settings and memory, no A/B')
     args = parser.parse_args()
     digest = args.sha.lower()
     require(re.fullmatch('[0-9a-f]{12}', args.cache) and args.cache != A_CACHE, 'Invalid candidate --cache')
@@ -576,8 +615,9 @@ def main():
     target = checked(root / 'target', 'dir')
     for key in ENV_NAMES:
         require(Path(os.environ.get(key, '')) == target, f'{key} must point to {target}')
-    paths = {'A': checked(target / f'rust-{A_CACHE}' / f'checks-{A_SHA}.exe', 'file'),
-             'B': checked(target / f'rust-{args.cache}' / f'checks-{digest}.exe', 'file')}
+    paths = {'B': checked(target / f'rust-{args.cache}' / f'checks-{digest}.exe', 'file')}
+    if not args.cycles_only:
+        paths['A'] = checked(target / f'rust-{A_CACHE}' / f'checks-{A_SHA}.exe', 'file')
     input_paths = dict(paths, bench05=script, compare=helper)
     expected = {'A': A_SHA, 'B': digest}
     with ExitStack() as stack:
@@ -601,7 +641,7 @@ def main():
         for key, path in paths.items():
             runner['console_pe'](streams[key], path)
         window = api.palette()
-        dest = target / ('bench05-' + secrets.token_hex(8))
+        dest = target / (('cycles-' if args.cycles_only else 'bench05-') + secrets.token_hex(8))
         dest.mkdir(mode=0o700)
         checked(dest, 'dir')
         work = dest / 'work'
@@ -609,6 +649,8 @@ def main():
         checked(work, 'dir')
         env = dict.fromkeys([*ENV_NAMES, 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'PATH'], str(work))
         print(f'Output: {dest}', flush=True)
+        if args.cycles_only:
+            return cycles_only(runner, api, dest, env, paths['B'], inputs, verify, window)
         return run(runner, api, dest, env, {'A': paths['A'], 'glass': paths['B'], 'gdi': paths['B']},
                    window, inputs, verify, args.cache)
 

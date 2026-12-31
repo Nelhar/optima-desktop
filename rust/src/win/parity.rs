@@ -523,6 +523,47 @@ fn real_hwnd_matrix_192_and_glyphs() {
 fn glass_matrix_and_resources() {
     matrix(true, &[(0, 0, 400, 320), (0, 0, 900, 560)]);
 }
+fn notice_text_fits(h: HWND, id: i32, dpi: u32) {
+    let c = child(h, id);
+    let bounds = child_box(h, c);
+    let mut text = if id == 229 {
+        let len = send(c, LB_GETTEXTLEN, 0, 0);
+        assert!((1..=128).contains(&len));
+        let mut line = vec![0u16; len as usize + 1];
+        assert_eq!(send(c, LB_GETTEXT, 0, line.as_mut_ptr() as isize), len);
+        line.pop();
+        line
+    } else {
+        get_text(c).encode_utf16().collect()
+    };
+    let margin = px(
+        match id {
+            213 => 0,
+            229 => 22,
+            230 => 20,
+            _ => 6,
+        },
+        dpi,
+    );
+    let mut rect = RECT::default();
+    let font = send(c, WM_GETFONT, 0, 0);
+    assert_ne!(font, 0);
+    // Measure the actual native label and font, leaving room for borders and glyphs.
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        assert!(!dc.is_invalid());
+        let prior = SelectObject(dc, HGDIOBJ(font as *mut _));
+        DrawTextW(dc, &mut text, &mut rect, DT_CALCRECT | DT_NOPREFIX);
+        SelectObject(dc, prior);
+        let _ = DeleteDC(dc);
+    }
+    assert!(
+        rect.right > 0
+            && rect.right + margin <= bounds.right - bounds.left
+            && rect.bottom <= bounds.bottom - bounds.top,
+        "notice clipped {id} dpi={dpi} {rect:?} margin={margin} {bounds:?}"
+    );
+}
 fn matrix(glass: bool, sizes: &[(i32, i32, i32, i32)]) {
     paint::TEST_HC.set(Some(false));
     let a = start();
@@ -658,12 +699,12 @@ fn matrix(glass: bool, sizes: &[(i32, i32, i32, i32)]) {
                             raster::check_labelled(h, id, dpi);
                         }
                     }
-                    assert!((218..=223).all(|id| !shown(child(h, id))));
+                    assert!((218..=225).all(|id| !shown(child(h, id))));
                     click(h, 209);
                     assert_eq!(a.desk.saved(), view);
                     let idle = layout::plan(client, dpi, view, false);
                     let mut visible = Vec::new();
-                    for id in 213..=223 {
+                    for id in 213..=225 {
                         let control = child(h, id);
                         if matches!(id, 216 | 217) {
                             assert!(!shown(control));
@@ -688,7 +729,7 @@ fn matrix(glass: bool, sizes: &[(i32, i32, i32, i32)]) {
                             "workspace {id} {bounds:?}"
                         );
                         assert_eq!(bounds, expected, "workspace {id}");
-                        if matches!(id, 213 | 222) {
+                        if matches!(id, 213 | 222 | 224 | 225) {
                             let mut text: Vec<u16> = get_text(control).encode_utf16().collect();
                             let mut rect = RECT {
                                 right: bounds.right - bounds.left,
@@ -727,6 +768,90 @@ fn matrix(glass: bool, sizes: &[(i32, i32, i32, i32)]) {
                     if glass {
                         verify_scene(&a, client, dpi, &[201, 202, 203, 204, 218, 219, 220, 221]);
                     }
+                    click(h, 225);
+                    let mut search_boxes = Vec::new();
+                    for id in [213, 225, 226, 227] {
+                        let c = child(h, id);
+                        let b = child_box(h, c);
+                        assert!(
+                            shown(c)
+                                && b.left >= idle.work.left
+                                && b.top >= idle.work.top
+                                && b.right <= idle.work.right
+                                && b.bottom <= idle.work.bottom
+                                && b.right > b.left
+                                && b.bottom > b.top,
+                            "search {id} dpi={dpi}: {b:?}"
+                        );
+                        assert!(search_boxes.iter().all(|&other| disjoint(other, b)));
+                        search_boxes.push(b);
+                    }
+                    assert!((218..=224).all(|id| !shown(child(h, id))));
+                    if system == 0 && islands == 0 {
+                        let input = child(h, 226);
+                        let bounds = child_box(h, input);
+                        let empty = raster::capture(&a, Desk);
+                        send(input, WM_CHAR, 'К' as usize, 1);
+                        assert_eq!(get_text(input), "К");
+                        let typed = raster::capture(&a, Desk);
+                        assert!(
+                            (bounds.top..bounds.bottom).any(|y| {
+                                let row = (y * client.right + bounds.left) as usize * 4;
+                                let end = row + (bounds.right - bounds.left) as usize * 4;
+                                empty[row..end] != typed[row..end]
+                            }),
+                            "search text absent from frame, dpi={dpi}"
+                        );
+                        raster::verify_backend(&a, glass);
+                    }
+                    click(h, 225);
+                    assert!(!shown(child(h, 226)) && !shown(child(h, 227)));
+                    let bell = child_box(h, child(h, 228));
+                    notice_text_fits(h, 228, dpi);
+                    assert!(
+                        bell.left >= idle.system.left
+                            && bell.top >= idle.system.top
+                            && bell.right <= idle.system.right
+                            && bell.bottom <= idle.system.bottom
+                            && disjoint(bell, idle.grips[0])
+                            && [203, 204]
+                                .iter()
+                                .all(|&id| disjoint(bell, child_box(h, child(h, id)))),
+                        "notification button overlaps system controls"
+                    );
+                    click(h, 228);
+                    let mut center = Vec::new();
+                    for id in [213, 229, 230, 231, 232, 233] {
+                        notice_text_fits(h, id, dpi);
+                        let c = child(h, id);
+                        let b = child_box(h, c);
+                        assert!(
+                            shown(c)
+                                && b.left >= idle.work.left
+                                && b.top >= idle.work.top
+                                && b.right <= idle.work.right
+                                && b.bottom <= idle.work.bottom
+                                && b.right > b.left
+                                && b.bottom > b.top
+                                && center.iter().all(|&other| disjoint(other, b)),
+                            "notice layout {id} dpi={dpi}: {b:?}"
+                        );
+                        center.push(b);
+                    }
+                    assert!((218..=227).all(|id| !shown(child(h, id))));
+                    if system == 0 && islands == 0 {
+                        let _ = raster::capture(&a, Desk);
+                        raster::verify_backend(&a, glass);
+                    }
+                    click(h, 230);
+                    notice_text_fits(h, 228, dpi);
+                    let label = get_text(child(h, 228));
+                    assert!(
+                        matches!(label.as_str(), "Не беспокоить" | "Тихо" | "✉"),
+                        "unrecognizable quiet control"
+                    );
+                    click(h, 230);
+                    click(h, 233);
                     click(h, 204);
                     assert_eq!(a.desk.saved(), Default::default());
                     click(h, 203);

@@ -7,6 +7,8 @@ use std::{
     sync::OnceLock,
 };
 use windows::Win32::UI::Controls::EM_GETMODIFY;
+#[path = "spaces.rs"]
+mod spaces;
 
 // One UI owner per thread. An active callback holds an Rc even when nested
 // destruction removes the entry. No registry borrow survives a callback.
@@ -85,7 +87,24 @@ impl Entry {
     }
 }
 type Writer = Box<dyn Fn(Settings) -> bool>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TaskAction {
+    Show,
+    Minimize,
+    Close,
+    Move(u8),
+}
+
+#[derive(Clone, Copy)]
+enum Activation {
+    Launcher,
+    TaskHere(u64),
+    Search(Option<u64>),
+}
+
 pub(super) struct Host {
+    spaces: Cell<spaces::Spaces>,
+    visibility_pending: Cell<bool>,
     windows: [RefCell<Option<Rc<Entry>>>; 3],
     pub desk: desk::Desk,
     pub pair: RefCell<Pair<pair::State>>,
@@ -106,6 +125,8 @@ pub(super) struct Host {
     pub control: Cell<bool>,
     pub shifted: Cell<bool>,
     pub menu_choice: Cell<Option<u8>>,
+    #[cfg(test)]
+    pub during_task_menu: Cell<Option<fn(&Host)>>,
     pub writer: RefCell<Option<Writer>>,
     #[cfg(test)]
     pub activations: Cell<usize>,
@@ -116,6 +137,8 @@ impl Host {
             return None;
         }
         let host = Rc::new(Self {
+            spaces: Default::default(),
+            visibility_pending: Cell::new(false),
             windows: Default::default(),
             desk: desk::Desk::new(initial, !hidden && cfg!(feature = "minimal-glass")),
             pair: Default::default(),
@@ -136,6 +159,8 @@ impl Host {
             control: Cell::new(false),
             shifted: Cell::new(false),
             menu_choice: Cell::new(None),
+            #[cfg(test)]
+            during_task_menu: Cell::new(None),
             writer: RefCell::new(None),
             #[cfg(test)]
             activations: Cell::new(0),
@@ -248,6 +273,9 @@ impl Host {
             frame_ok: Cell::new(true),
             minimized: Cell::new(false),
         });
+        if role != Desk {
+            self.assign_current(role);
+        }
         self.windows[role as usize].replace(Some(w.clone()));
         let built = match &w.doc {
             Some(d) => d.build(self, h, dpi),
@@ -288,10 +316,15 @@ impl Host {
         }
     }
     pub fn recovery_needed(&self) -> bool {
-        self.pending_frame.get().is_some() || self.focus_failed.get()
+        self.visibility_pending.get()
+            || self.pending_frame.get().is_some()
+            || self.focus_failed.get()
     }
     // Called only under opening/changing. Do not retain a placement for a successor.
     pub fn recover_frame(&self) -> bool {
+        if self.visibility_pending.get() && !self.restore_visibility() {
+            return false;
+        }
         if let Some(state) = self.pending_frame.get() {
             if state.live(self) && !state.restore(self) && state.live(self) {
                 return false;
@@ -397,18 +430,27 @@ impl Host {
         }
     }
     pub fn activate(&self, role: Role) -> bool {
-        self.activate_target(role, None)
+        self.activate_target(role, Activation::Launcher)
     }
     pub fn switch_existing(&self, role: Role, epoch: u64) -> bool {
-        role != Desk && self.activate_target(role, Some(epoch))
+        role != Desk && self.activate_target(role, Activation::TaskHere(epoch))
     }
-    fn activate_target(&self, role: Role, expected: Option<u64>) -> bool {
-        // A task button is bound to an instance. A launcher may create one.
-        if let Some(epoch) = expected
-            && !self
-                .entry(role)
-                .is_some_and(|w| w.epoch == epoch && self.live(&w))
-        {
+    pub(super) fn activate_search(&self, role: Role, expected: Option<u64>) -> bool {
+        role != Desk && self.activate_target(role, Activation::Search(expected))
+    }
+    fn activate_target(&self, role: Role, mode: Activation) -> bool {
+        let valid = |existing: Option<&Entry>| {
+            let matches_epoch = |epoch| existing.is_some_and(|w| w.epoch == epoch && self.live(w));
+            match mode {
+                Activation::Launcher => true,
+                Activation::TaskHere(epoch) => {
+                    matches_epoch(epoch) && existing.is_some_and(|w| self.here(w))
+                }
+                Activation::Search(Some(epoch)) => matches_epoch(epoch),
+                Activation::Search(None) => existing.is_none(),
+            }
+        };
+        if !matches!(mode, Activation::Launcher) && !valid(self.entry(role).as_deref()) {
             return false;
         }
         if self.closing.get() || self.changing.get() || self.opening.replace(true) {
@@ -418,12 +460,17 @@ impl Host {
             self.opening.set(false);
             return false;
         }
+        // Recovery can deliver window messages; use the revalidated entry for activation.
+        let existing = self.entry(role);
+        if !valid(existing.as_deref()) {
+            self.opening.set(false);
+            return false;
+        }
         #[cfg(test)]
         self.activations.set(self.activations.get() + 1);
         let from = self.active().unwrap_or(Receipt);
         let source = self.entry(from);
-        let existing = self.entry(role);
-        let launching = expected.is_none() && existing.is_none();
+        let launching = existing.is_none();
         let target = if launching && !(self.hidden && self.deny_activation.get()) {
             // Rotate the hidden task HWND before publishing a new instance.
             if self.entry(Desk).is_some() && !self.desk.prepare_task(role) {
@@ -432,11 +479,9 @@ impl Host {
                 self.create(role, from)
             }
         } else {
-            existing.filter(|e| expected.is_none_or(|epoch| e.epoch == epoch))
+            existing
         };
-        let ok = target
-            .as_ref()
-            .is_some_and(|e| self.bring(e, e.target(self, from)));
+        let ok = target.as_ref().is_some_and(|e| self.follow(e, from));
         if !ok
             && launching
             && let Some(e) = target
@@ -455,9 +500,43 @@ impl Host {
         self.opening.set(false);
         ok
     }
-    fn close(&self, w: &Entry) {
-        if self.changing.get() || self.opening.get() || self.closing.replace(true) {
-            return;
+    pub fn minimize_task(&self, w: &Entry) -> bool {
+        if w.role == Desk
+            || !self.here(w)
+            || !self.live(w)
+            || self.paired()
+            || self.minimized(w)
+            || self.pending_frame.get().is_some()
+            || self.visibility_pending.get()
+            || self.opening.get()
+            || self.closing.get()
+            || self.changing.replace(true)
+        {
+            return false;
+        }
+        if self.hidden {
+            w.minimized.set(true);
+            self.desk.update_task(self, w.role);
+        } else {
+            // Return value reports previous visibility, not success. Keep Desk active.
+            let _ = unsafe { ShowWindow(w.h, SW_SHOWMINNOACTIVE) };
+        }
+        self.changing.set(false);
+        self.live(w) && self.minimized(w)
+    }
+
+    // Cancellation is a handled choice, not a placement failure.
+    pub fn close(&self, w: &Entry) -> bool {
+        if !self.here(w) {
+            return false;
+        }
+        if w.role == Desk && self.remote_documents() {
+            self.desk.space_notice();
+            return false;
+        }
+        if !self.live(w) || self.changing.get() || self.opening.get() || self.closing.replace(true)
+        {
+            return false;
         }
         let was_active = self.active() == Some(w.role);
         let dirty = w.role == Book
@@ -489,6 +568,7 @@ impl Host {
                     && w.role == Desk
                     && let Some((role, epoch)) = caller
                     && let Some(e) = self.entry(role)
+                    && self.here(&e)
                     && e.epoch == epoch
                     && !self.minimized(&e)
                 {
@@ -497,6 +577,7 @@ impl Host {
             }
         }
         self.closing.set(false);
+        !allowed || !self.live(w)
     }
     fn remove(&self, w: &Entry) {
         self.windows[w.role as usize].take();
@@ -555,6 +636,59 @@ impl Host {
     pub fn commit(&self, s: Settings) -> bool {
         s.valid() && (!self.hidden || self.writer.borrow().as_ref().is_none_or(|write| write(s)))
     }
+    pub fn task_menu(
+        &self,
+        button: HWND,
+        at: Option<POINT>,
+        minimized: bool,
+        paired: bool,
+    ) -> Option<TaskAction> {
+        use TaskAction::*;
+        let can_minimize = !minimized && !paired;
+        // The indices are command IDs, not row positions. Omitting Minimize
+        // must never turn a stale Minimize choice into Close.
+        let mut labels = [""; 7];
+        labels[..3].copy_from_slice(&[
+            if minimized {
+                "Восстановить"
+            } else {
+                "Показать"
+            },
+            if can_minimize { "Свернуть" } else { "" },
+            "Закрыть",
+        ]);
+        for (i, label) in ["На стол 1", "На стол 2", "На стол 3", "На стол 4"]
+            .into_iter()
+            .enumerate()
+        {
+            if self.destination(i as u8) {
+                labels[3 + i] = label;
+            }
+        }
+        let choice = if self.hidden {
+            let choice = self.menu_choice.take();
+            #[cfg(test)]
+            if let Some(callback) = self.during_task_menu.take() {
+                callback(self);
+            }
+            choice
+        } else {
+            let r = frame(button)?;
+            let p = at.unwrap_or(POINT {
+                x: r.left,
+                y: r.bottom,
+            });
+            popup(self.root(Desk), p, &labels, None, Some(2))
+        };
+        match choice? {
+            0 => Some(Show),
+            1 if can_minimize => Some(Minimize),
+            2 => Some(Close),
+            id @ 3..=6 if self.destination(id - 3) => Some(Move(id - 3)),
+            _ => None,
+        }
+    }
+
     pub fn tile_menu(&self, owner: HWND, id: i32, at: Option<POINT>) -> Option<u8> {
         let role = match id {
             218 => Receipt,
@@ -575,7 +709,7 @@ impl Host {
                 x: r.left,
                 y: r.bottom,
             });
-            popup(desk.h, p, &["Открыть", "Скрыть со стола"], None)
+            popup(desk.h, p, &["Открыть", "Скрыть со стола"], None, None)
         };
         // TrackPopupMenu pumps messages. Neither handle nor role alone is identity.
         if !self.live(&desk)
@@ -614,6 +748,7 @@ impl Host {
                 .iter()
                 .position(|&mode| mode == checked)
                 .map(|i| i as u8),
+            None,
         )
         .and_then(|i| MODES.get(i as usize).copied());
         if !self.live(&desk) || button != child(desk.h, id) {
@@ -646,7 +781,7 @@ impl Host {
         if msg.message == BM_CLICK
             && let Some(desk) = self.entry(Desk)
         {
-            return [220, 221]
+            return [220, 221, 224]
                 .into_iter()
                 .any(|id| msg.hwnd != HWND::default() && child(desk.h, id) == msg.hwnd);
         }
@@ -659,6 +794,9 @@ impl Host {
         let Some(w) = self.lookup(unsafe { GetAncestor(msg.hwnd, GA_ROOT) }) else {
             return false;
         };
+        if !self.here(&w) {
+            return true;
+        }
         if !w.ready.get() {
             return false;
         }
@@ -737,8 +875,14 @@ impl Host {
                 let from = self.caller.get().map_or(Receipt, |v| v.0);
                 focus(e.target(self, from));
             }
-            WM_CLOSE => self.close(e),
-            WM_COMMAND if self.closing.get() || !e.ready.get() => {}
+            WM_CLOSE => {
+                self.close(e);
+            }
+            // Ignore remote clicks, not EDIT notifications which invalidate consent.
+            WM_COMMAND
+                if self.closing.get()
+                    || !e.ready.get()
+                    || (!self.here(e) && (wp.0 >> 16) & 0xffff == 0) => {}
             _ => {
                 return match &e.doc {
                     Some(d) => d.message(self, msg, wp, lp),
@@ -749,11 +893,28 @@ impl Host {
         Some(LRESULT(0))
     }
 }
-fn popup(h: HWND, p: POINT, labels: &[&str], checked: Option<u8>) -> Option<u8> {
+fn popup(
+    h: HWND,
+    p: POINT,
+    labels: &[&str],
+    checked: Option<u8>,
+    last: Option<usize>,
+) -> Option<u8> {
     // Menu belongs to this stack frame, including cancellation and append errors.
     unsafe {
         let menu = CreatePopupMenu().ok()?;
-        let built = labels.iter().enumerate().all(|(i, label)| {
+        // Put destructive commands last without renumbering native menu IDs.
+        let order = (0..labels.len()).filter(|&i| Some(i) != last).chain(last);
+        let built = order.into_iter().all(|i| {
+            let Some(label) = labels.get(i) else {
+                return false;
+            };
+            if label.is_empty() {
+                return true;
+            }
+            if Some(i) == last && AppendMenuW(menu, MF_SEPARATOR, 0, None).is_err() {
+                return false;
+            }
             let flag = if checked == Some(i as u8) {
                 MF_CHECKED
             } else {

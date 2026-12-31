@@ -10,7 +10,7 @@ pub(super) struct Plan {
     pub(super) frames: [RECT; 2],
     pub(super) grips: [RECT; 2],
     pub(super) cells: [RECT; 15], // Child ID minus 201.
-    pub(super) extra: [RECT; 8],  // Child ID minus 216.
+    pub(super) extra: [RECT; 10], // Child ID minus 216.
     pub(super) short_label: bool,
 }
 
@@ -277,7 +277,13 @@ pub(super) fn plan(client: RECT, dpi: u32, view: Settings, editing: bool) -> Pla
     let h = editor.height();
     let wide = work.width() >= px(296);
     let panel_y = h - px(58);
-    p.extra[6] = editor.cell(0, 0, w, px(22)).rect();
+    let compact = w < px(240);
+    let switcher = px(if compact { 70 } else { 92 });
+    let search = px(if compact { 56 } else { 76 });
+    let left = w - switcher - px(4) - search;
+    p.extra[6] = editor.cell(0, 0, left - px(4), px(22)).rect();
+    p.extra[9] = editor.cell(left, 0, search, px(22)).rect();
+    p.extra[8] = editor.cell(w - switcher, 0, switcher, px(22)).rect();
     p.extra[7] = editor.cell(0, panel_y, w, px(22)).rect();
     for i in 0..2 {
         let offset = i as i64;

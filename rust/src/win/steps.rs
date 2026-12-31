@@ -282,7 +282,7 @@ mod tests {
         assert!(s.app.desk.glass_failed.get());
         let accepted = s.app.desk.invalidated.get();
         assert_ne!(accepted & (1 << 11), 0, "settings label not invalidated");
-        for id in 201..=223 {
+        for id in 201..=225 {
             assert_ne!(
                 accepted & (1 << (id - 200)),
                 0,
@@ -306,6 +306,33 @@ mod tests {
                 selected == raster::control_pixels(h, tile),
                 "settings cancelled selection"
             );
+        }
+    }
+    #[test]
+    fn glass_task_menu_round_trip() {
+        let s = Session::with_renderer(true);
+        let app = &s.app;
+        let h = app.root(Desk);
+        let task = child(h, 220);
+        assert!(focus(task));
+        let original = raster::capture(app, Desk);
+        raster::verify_backend(app, true);
+        let receipt = app.entry(Receipt).unwrap();
+        for _ in 0..3 {
+            app.menu_choice.set(Some(1));
+            checks::send(h, WM_CONTEXTMENU, task.0 as usize, -1);
+            assert!(app.minimized(&receipt) && app.live(&receipt));
+            assert_eq!(get_text(task), "Квитанция — свёрнута");
+            assert!(raster::capture(app, Desk) != original);
+            raster::verify_backend(app, true);
+            app.menu_choice.set(Some(0));
+            checks::send(h, WM_CONTEXTMENU, task.0 as usize, -1);
+            assert_eq!(app.active(), Some(Receipt));
+            assert!(app.live(&receipt) && !app.minimized(&receipt));
+            checks::click(receipt.h, 113);
+            assert_eq!(unsafe { GetFocus() }, task);
+            assert!(raster::capture(app, Desk) == original);
+            raster::verify_backend(app, true);
         }
     }
     #[test]

@@ -37,6 +37,7 @@ thread_local! {
     pub(super) static NOTICE: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     pub(super) static READS: Cell<u32> = const { Cell::new(0) };
     pub(super) static FAIL_REPLACE: Cell<bool> = const { Cell::new(false) };
+    pub(super) static REDIRECT_BUTTON_FOCUS: Cell<Option<HWND>> = const { Cell::new(None) };
 }
 const REPORT: i32 = 109;
 const DENY: i32 = 110;
@@ -631,8 +632,8 @@ impl Docs {
         }
     }
 
-    fn finish_review(&self, id: usize) {
-        let text = {
+    fn finish_review(&self, host: &Host, id: usize) {
+        let (text, version) = {
             let mut state = self.state.borrow_mut();
             if id == 0 || state.run.as_ref().is_none_or(|run| run.id != id) {
                 return;
@@ -640,19 +641,43 @@ impl Docs {
             let Some(run) = state.run.take() else { return };
             if run.version != state.review.version() {
                 state.review.revoke();
-                "Снимок устарел. Запросите проверку текущей версии заново.".into()
+                (
+                    "Снимок устарел. Запросите проверку текущей версии заново.".into(),
+                    None,
+                )
             } else if let Some(result) = state.review.finish(&run.job) {
-                format!(
-                    "Результат снимка версии {} · Разовый доступ завершён.\r\n{result}",
-                    run.version
+                (
+                    format!(
+                        "Результат снимка версии {} · Разовый доступ завершён.\r\n{result}",
+                        run.version
+                    ),
+                    Some(run.version),
                 )
             } else {
                 state.review.revoke();
-                "Ответ не принят. Запросите проверку текущей версии заново.".into()
+                (
+                    "Ответ не принят. Запросите проверку текущей версии заново.".into(),
+                    None,
+                )
             }
         };
-        stop_timer(self.root.get(), id);
+        let root = self.root.get();
+        // Refresh can reenter Win32. Bind the result to this instance before that.
+        let notice = version.and_then(|version| {
+            let entry = host.entry(Role::Book)?;
+            (entry.h == root
+                && entry
+                    .doc
+                    .as_ref()
+                    .is_some_and(|doc| std::ptr::eq(doc, self))
+                && host.live(&entry))
+            .then_some((entry.epoch, version))
+        });
+        stop_timer(root, id);
         self.refresh_review(&text);
+        if let Some((epoch, version)) = notice {
+            host.desk.notify_review(epoch, version);
+        }
     }
 
     fn invoke(&self, host: &Host, id: i32) {
@@ -830,7 +855,7 @@ impl Docs {
                 // A modal close confirmation disables its owner. Leave the live run intact
                 // until the user declines (next tick) or Host destroys the document (cleanup).
                 if self.ready.get() && self.book() && enabled(self.root.get()) {
-                    self.finish_review(wp.0);
+                    self.finish_review(host, wp.0);
                 }
                 Some(LRESULT(0))
             }
@@ -1137,5 +1162,14 @@ unsafe extern "system" fn button_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
     }
     // SAFETY: delegate unchanged parameters to the original Win32 procedure of this button.
-    unsafe { CallWindowProcW(original, hwnd, msg, wp, lp) }
+    let result = unsafe { CallWindowProcW(original, hwnd, msg, wp, lp) };
+    #[cfg(test)]
+    if msg == WM_SETFOCUS
+        && current_focus() == hwnd
+        && let Some(control) = REDIRECT_BUTTON_FOCUS.take()
+        && !focus(control)
+    {
+        REDIRECT_BUTTON_FOCUS.set(Some(control));
+    }
+    result
 }

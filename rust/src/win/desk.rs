@@ -36,11 +36,17 @@ use super::{
 };
 use crate::model::{Preferences, Settings};
 
+#[path = "notices.rs"]
+mod notices;
+use notices::{BACK, BELL, CLEAR, FEED, Notices, QUIET, REMOVE};
+#[path = "search.rs"]
+mod search;
+use search::{QUERY, RESULTS, SEARCH, Search};
 #[path = "workspace.rs"]
 mod workspace;
 use workspace::{
-    CHECK_BOOK, CHECK_RECEIPT, TILE_BOOK, TILE_RECEIPT, WINDOW_BOOK, WINDOW_RECEIPT, WINDOWS_LABEL,
-    WORKSPACE_LABEL, Workspace, tile_index, window_index,
+    CHECK_BOOK, CHECK_RECEIPT, SPACES, TILE_BOOK, TILE_RECEIPT, WINDOW_BOOK, WINDOW_RECEIPT,
+    WINDOWS_LABEL, WORKSPACE_LABEL, Workspace, tile_index, window_index,
 };
 
 const RECEIPT: i32 = 201;
@@ -58,7 +64,7 @@ const ISLAND_LABEL: i32 = 212;
 const STATUS: i32 = 213;
 const FIRST_CAPTION: i32 = 214;
 const SECOND_CAPTION: i32 = 215;
-const TAB_ORDER: [i32; 16] = [
+const TAB_ORDER: [i32; 23] = [
     RECEIPT,
     BOOK,
     SETTINGS,
@@ -67,6 +73,13 @@ const TAB_ORDER: [i32; 16] = [
     TILE_BOOK,
     WINDOW_RECEIPT,
     WINDOW_BOOK,
+    SPACES,
+    SEARCH,
+    BELL,
+    QUIET,
+    REMOVE,
+    CLEAR,
+    BACK,
     SYSTEM_EDGE,
     ISLAND_EDGE,
     SEPARATE,
@@ -182,7 +195,7 @@ pub(super) struct Desk {
     pub(super) glass_failed: Cell<bool>,
     paint_retry: Cell<bool>,
     #[cfg(test)]
-    pub(super) invalidated: Cell<u32>,
+    pub(super) invalidated: Cell<u64>,
     #[cfg(any(test, feature = "hidden-checks"))]
     pub(super) painted: Cell<u32>,
     #[cfg(any(test, feature = "hidden-checks"))]
@@ -193,6 +206,8 @@ pub(super) struct Desk {
     pub(super) refuse_caption: Cell<u8>,
     drag: Cell<Option<Drag>>,
     workspace: Workspace,
+    search: Search,
+    notices: Notices,
 }
 
 impl Desk {
@@ -233,6 +248,8 @@ impl Desk {
             hot: Cell::default(),
             drag: Cell::default(),
             workspace: Workspace::default(),
+            search: Search::default(),
+            notices: Notices::default(),
         }
     }
 
@@ -274,7 +291,7 @@ impl Desk {
         }
         // SAFETY: hwnd is a live UI-thread window; the match below checks its identity.
         let id = unsafe { GetDlgCtrlID(hwnd) };
-        ((RECEIPT..=WINDOWS_LABEL).contains(&id) && self.control(id) == hwnd).then_some(id)
+        ((RECEIPT..=BACK).contains(&id) && self.control(id) == hwnd).then_some(id)
     }
 
     fn available(&self, id: i32) -> bool {
@@ -289,7 +306,8 @@ impl Desk {
         } else {
             let index = usize::from(from == Role::Book);
             if let Some((id, epoch)) = self.workspace.origin.get()
-                && (tile_index(id).or_else(|| window_index(id)) == Some(index))
+                && (matches!(id, SEARCH | BELL)
+                    || tile_index(id).or_else(|| window_index(id)) == Some(index))
                 && self.workspace.epochs.get()[index] == Some(epoch)
                 && self.available(id)
             {
@@ -315,6 +333,7 @@ impl Desk {
             (BOOK, "BUTTON", "Книга", drawn),
             (SETTINGS, "BUTTON", "Панели и острова", drawn),
             (UNDO, "BUTTON", "Отменить настройку", drawn),
+            (BELL, "BUTTON", "Уведомления", button),
             (SYSTEM_LABEL, "STATIC", "Системная полоса", SS_NOPREFIX),
             (SYSTEM_EDGE, "COMBOBOX", "", combo),
             (ISLAND_LABEL, "STATIC", "Острова", SS_NOPREFIX),
@@ -362,8 +381,15 @@ impl Desk {
         self.ready.get()
     }
 
+    pub(super) fn space_notice(&self) {
+        self.status("На других столах есть окна. Вернитесь к ним через «Столы».");
+    }
+
     pub(super) fn sync_windows(&self, host: &Host) {
         self.sync_document_windows(host);
+        if self.ready.get() {
+            self.sync_notice_book(host);
+        }
     }
 
     pub(super) fn resize(&self, _host: &Host, dpi: u32, frame_ok: bool) {
@@ -400,7 +426,7 @@ impl Desk {
         } else {
             next[1]
         };
-        for id in RECEIPT..=WINDOWS_LABEL {
+        for id in RECEIPT..=BACK {
             if !self.ready_for(token) || self.font_dpi.get() != dpi {
                 break;
             }
@@ -481,6 +507,10 @@ impl Desk {
         }
         self.status(if !ok {
             BAD_LAYOUT
+        } else if self.search.open.get() {
+            self.search.hint()
+        } else if self.notices.open.get() {
+            self.notices.hint()
         } else if editing {
             PREVIEW
         } else {
@@ -573,6 +603,7 @@ impl Desk {
                 show(c, visible);
             }
         }
+        ok &= self.layout_bell(token, editing, upright);
         self.layout_workspace(token, arrangement.extra, editing, shortcuts) && ok
     }
 
@@ -635,6 +666,7 @@ impl Desk {
 
     fn publish_inner(&self, host: &Host, token: (HWND, u64), operation: Publish) -> bool {
         let mut next = self.preferences.borrow().clone();
+        let notify = matches!(operation, Publish::Apply) && next.changed();
         match operation {
             Publish::Appearance(s) => {
                 if !next.begin() {
@@ -679,6 +711,9 @@ impl Desk {
         if accepted {
             self.preferences.replace(next);
             self.sync_editor();
+            if notify && self.ready_for(token) {
+                self.notify_settings();
+            }
         } else {
             self.preview();
             if self.ready_for(token) {
@@ -732,7 +767,7 @@ impl Desk {
         invalidate(self.root.get());
         // WS_CLIPCHILDREN: labels, checkboxes and selectors need their own
         // invalidations when the background or the system palette changes.
-        for id in RECEIPT..=WINDOWS_LABEL {
+        for id in RECEIPT..=BACK {
             let c = self.control(id);
             if alive(c) {
                 // Invalidate only our own control. Hidden HWNDs can accept
@@ -756,7 +791,13 @@ impl Desk {
         }
         let id = (wp.0 & 0xffff) as i32;
         let c = HWND(lp.0 as *mut c_void);
-        if (!(RECEIPT..=CANCEL).contains(&id) && !(CHECK_RECEIPT..=WINDOW_BOOK).contains(&id))
+        if id == QUERY && high_word(wp.0) == EN_CHANGE && alive(c) && c == self.control(QUERY) {
+            self.filter_search(host);
+            return;
+        }
+        if (!(RECEIPT..=CANCEL).contains(&id)
+            && !(CHECK_RECEIPT..=WINDOW_BOOK).contains(&id)
+            && !matches!(id, SPACES | SEARCH | BELL | QUIET..=BACK))
             || !alive(c)
             || c != self.control(id)
         {
@@ -810,19 +851,52 @@ impl Desk {
             return;
         }
         let token = self.token();
+        if self.notices.busy.get() {
+            return;
+        }
+        if self.notices.open.get() && id < BELL {
+            self.close_notices(false);
+            if !self.ready_for(token) {
+                return;
+            }
+        }
+        if self.search.open.get() && id != SEARCH {
+            if self.search.busy.get() {
+                return;
+            }
+            self.close_search(false);
+            if !self.ready_for(token) {
+                return;
+            }
+        }
         match id {
+            BELL | QUIET..=BACK if !editing => self.notice_command(id),
+            SEARCH if !editing => self.toggle_search(host),
+            SPACES if !editing && self.drag.get().is_none() => {
+                if self.workspace.menu_open.get() || !self.layout_ok.get() {
+                    return;
+                }
+                self.workspace.menu_open.set(true);
+                self.cancel_press();
+                if self.ready_for(token) && focus(c) && self.ready_for(token) {
+                    let ok = host.choose_space(c);
+                    if self.ready_for(token) && !self.view().1 {
+                        self.status(if ok {
+                            ""
+                        } else {
+                            "Не удалось сменить стол. Повторите действие."
+                        });
+                    }
+                }
+                if self.token() == token {
+                    self.workspace.menu_open.set(false);
+                }
+            }
             RECEIPT | BOOK if self.drag.get().is_none() => {
                 self.open_document(host, (id - RECEIPT) as usize, id);
             }
             SETTINGS => {
-                let started = self.preferences.borrow_mut().begin();
-                if started {
-                    self.last_setting.set(SYSTEM_EDGE);
-                    self.preview();
-                    if self.ready_for(token) {
-                        self.sync_editor();
-                    }
-                }
+                self.begin_settings(token);
             }
             UNDO => {
                 if !self.publish(host, Publish::Undo) && self.ready_for(token) {
@@ -934,7 +1008,38 @@ impl Desk {
         }
     }
 
-    fn context_menu(&self, host: &Host, mut source: HWND, screen: Option<POINT>) {
+    fn begin_settings(&self, token: (HWND, u64)) {
+        let started = self.preferences.borrow_mut().begin();
+        if started {
+            self.last_setting.set(SYSTEM_EDGE);
+            self.preview();
+            if self.ready_for(token) {
+                self.sync_editor();
+            }
+        }
+    }
+
+    fn context_menu(&self, host: &Host, source: HWND, screen: Option<POINT>) {
+        if self.notices.open.get() {
+            if self.notices.busy.get() || self.id_of(source).is_some_and(|id| id >= BELL) {
+                return;
+            }
+            self.close_notices(true);
+        }
+        if self.search.open.get() {
+            return;
+        }
+        let token = self.token();
+        if self.workspace.menu_open.replace(true) {
+            return;
+        }
+        self.show_context_menu(host, source, screen);
+        if self.token() == token {
+            self.workspace.menu_open.set(false);
+        }
+    }
+
+    fn show_context_menu(&self, host: &Host, mut source: HWND, screen: Option<POINT>) {
         let token = self.token();
         let owner = token.0;
         if !self.ready_for(token)
@@ -952,7 +1057,8 @@ impl Desk {
                     if !unsafe { ScreenToClient(owner, &mut local).as_bool() } {
                         return;
                     }
-                    let Some(id) = self.tile_at(local).or_else(|| self.shortcut_at(local)) else {
+                    let Some(id) = self.workspace_at(local).or_else(|| self.shortcut_at(local))
+                    else {
                         return;
                     };
                     self.control(id)
@@ -962,6 +1068,10 @@ impl Desk {
         let Some(id) = self.id_of(source) else {
             return;
         };
+        if let Some(index) = window_index(id) {
+            self.panel_menu(host, source, index, screen);
+            return;
+        }
         if tile_index(id).is_some() {
             self.tile_menu(host, source, id, screen);
             return;
@@ -1024,6 +1134,8 @@ impl Desk {
     }
 
     fn cancel_press(&self) {
+        self.notices.cancel_click();
+        self.search.cancel_click();
         self.cancel_panel_key();
         let c = self.pressed.take();
         if self.id_of(c).is_some() {
@@ -1065,7 +1177,8 @@ impl Desk {
             return false;
         };
         let tile = tile_index(id).is_some();
-        if !tile && !matches!(id, RECEIPT | BOOK) {
+        let task = window_index(id).is_some();
+        if !tile && !task && !matches!(id, RECEIPT | BOOK) {
             return false;
         }
         let repeat = repeated(lp);
@@ -1075,6 +1188,9 @@ impl Desk {
                 self.context_menu(host, c, None);
             }
             return true;
+        }
+        if task {
+            return false;
         }
         let (view, editing) = self.view();
         if tile {
@@ -1128,6 +1244,12 @@ impl Desk {
             msg.hwnd
         };
         let c = self.direct_control(raw_focus);
+        if let Some(handled) = self.notice_key(host, c, msg) {
+            return handled;
+        }
+        if let Some(handled) = self.search_key(host, c, msg) {
+            return handled;
+        }
         if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
             && self.id_of(c).and_then(window_index).is_some()
             && (msg.hwnd != c || focused() != c)
@@ -1298,7 +1420,7 @@ impl Desk {
     }
 
     fn activate_key_button(&self, id: i32, c: HWND) {
-        if matches!(id, SEPARATE | CAPTIONS | CHECK_RECEIPT | CHECK_BOOK) {
+        if matches!(id, SEPARATE | CAPTIONS | CHECK_RECEIPT | CHECK_BOOK | QUIET) {
             check(c, !checked(c));
         }
         self.click_command(id, c);
@@ -1787,7 +1909,12 @@ impl Desk {
                     }
                 }
             }
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => self.select_tile(None),
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                if self.notices.open.get() && !self.notices.busy.get() {
+                    self.close_notices(true);
+                }
+                self.select_tile(None);
+            }
             WM_MOUSEMOVE => self.move_drag(point(lp)),
             WM_LBUTTONUP => self.finish_drag(point(lp)),
             WM_CAPTURECHANGED => self.cancel_drag(),
@@ -1854,6 +1981,12 @@ impl Desk {
             return None;
         }
         let id = self.id_of(c)?;
+        if id == FEED {
+            return self.notice_mouse(host, c, msg, lp);
+        }
+        if id == RESULTS {
+            return self.search_mouse(host, c, msg, lp);
+        }
         let owner_drawn =
             (RECEIPT..=UNDO).contains(&id) || (TILE_RECEIPT..=WINDOW_BOOK).contains(&id);
         let tile = tile_index(id).is_some();
@@ -1939,7 +2072,7 @@ impl Desk {
                 }
                 return Some(LRESULT(0));
             }
-            WM_RBUTTONUP if shortcut || tile => {
+            WM_RBUTTONUP if shortcut || tile || window_index(id).is_some() => {
                 let mut screen = point(lp);
                 // SAFETY: c is the live receiving child; POINT is stack storage.
                 if unsafe { ClientToScreen(c, &mut screen).as_bool() } {
@@ -1947,7 +2080,7 @@ impl Desk {
                 }
                 return Some(LRESULT(0));
             }
-            WM_CONTEXTMENU if shortcut || tile => {
+            WM_CONTEXTMENU if shortcut || tile || window_index(id).is_some() => {
                 self.context_menu(host, c, menu_point(lp));
                 return Some(LRESULT(0));
             }
@@ -2022,6 +2155,8 @@ impl Desk {
         self.plan.replace(Plan::default());
         self.preferences.borrow_mut().cancel();
         self.workspace.reset();
+        self.search.reset();
+        self.notices.reset_view();
         self.drag.take();
         release_if_owned(root);
         self.font_dpi.set(0);
@@ -2218,6 +2353,17 @@ fn contains(r: RECT, p: POINT) -> bool {
 fn nonzero_dpi(dpi: u32) -> u32 {
     if dpi == 0 { 96 } else { dpi }
 }
+fn list_hit(list: HWND, lp: LPARAM) -> Option<usize> {
+    // LB_ITEMFROMPOINT returns the nearest item even below the final row.
+    let hit = send(list, LB_ITEMFROMPOINT, 0, lp.0).0;
+    let i = hit as usize & 0xffff;
+    let mut rect = RECT::default();
+    (hit >> 16 == 0
+        && send(list, LB_GETITEMRECT, i, (&mut rect as *mut RECT) as isize).0 >= 0
+        && contains(rect, point(lp)))
+    .then_some(i)
+}
+
 fn vertical(edge: u8) -> bool {
     matches!(edge, 1 | 3)
 }
