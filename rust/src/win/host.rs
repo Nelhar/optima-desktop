@@ -963,12 +963,14 @@ impl Host {
             WM_CLOSE => {
                 self.close(e);
             }
-            // A close confirmation blocks commands, not invalidation of the
-            // live Desk query. Check both the notification and its source HWND.
+            // While confirming close, only accept invalidations from the live editors.
             WM_COMMAND
                 if !e.ready.get()
                     || (self.closing.get()
-                        && !(e.role == Desk && self.desk.query_changed(wp, lp)))
+                        && !match &e.doc {
+                            Some(doc) => doc.invalidates_review(wp, lp),
+                            None => e.role == Desk && self.desk.query_changed(wp, lp),
+                        })
                     || (!self.here(e) && (wp.0 >> 16) & 0xffff == 0) => {}
             _ => {
                 return match &e.doc {

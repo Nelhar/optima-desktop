@@ -11,6 +11,27 @@ import sys
 
 
 CASES = {
+    'book-nested-button': ('win/docs.rs', 'if host.closing.get() {', 'if false {',
+                           'nested event consumed pending review: 513'),
+    'book-nested-tick': ('win/docs.rs', 'if !host.closing.get()', 'if true',
+                         'nested event consumed pending review: 275'),
+    'mixed-held': ('win/mixed_tests.rs', 'key(a, VK_RETURN, WM_KEYDOWN, true);',
+                   'key(a, VK_RETURN, WM_KEYUP, false); key(a, VK_RETURN, WM_KEYDOWN, false);',
+                   'held Enter opened another row'),
+    'return-required': ('win/return_tests.rs', '#[test]\nfn o1_return_after_preparing_escape()',
+                       '#[cfg(any())]\nfn o1_return_after_preparing_escape()',
+                       'Missing or duplicated mandatory test: win::workspace_tests::return_tests::o1_return_after_preparing_escape'),
+    'return-retry': ('win/host.rs', 'self.folders.requests.borrow_mut().push(id);',
+                     'self.folders.requests.borrow_mut().extend([id, id]);', 'Fake folder handoffs'),
+    'return-target': ('win/explorer.rs', 'Self::Downloads => FOLDERID_Downloads,',
+                      'Self::Downloads => FOLDERID_Documents,', 'Fake folder handoffs'),
+    'return-text': ('win/return_tests.rs', "queue(a, own_focus(a), WM_CHAR, '!' as usize, 1);",
+                    "send(docs.edit, EM_SETSEL, 0, -1); queue(a, own_focus(a), WM_CHAR, '!' as usize, 1);",
+                    'lost or replaced Book text'),
+    'orphan': ('win/search.rs', 'if k == VK_RETURN.0 && repeated(msg.lParam) {',
+               'if k == VK_RETURN.0 && repeated(msg.lParam) && self.search.reading_selection.get() {', 'orphan repeat submitted'),
+    'early-route': ('win/desk.rs', 'if let Some(handled) = self.search_key(host, c, msg) {',
+                    'if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize && self.search.reading_selection.get() { return false; }\n        if let Some(handled) = self.search_key(host, c, msg) {', 'first selection injection failed'),
     'folder-nested-repeat': ('win/search.rs', 'if k == VK_RETURN.0 && repeated(msg.lParam) {',
                              'if k == VK_RETURN.0 && repeated(msg.lParam) && !self.search.reading_selection.get() {',
                              'nested repeat lost or duplicated Enter'),
@@ -75,8 +96,12 @@ CASES = {
                       'self.control(BOOK)\n        } else if self.notices.open.get()', 'Enter opened a document with no hits'),
     'search-edit-focus': ('win/desk.rs', 'self.control(QUERY)\n        } else if self.notices.open.get()',
                           'self.control(RESULTS)\n        } else if self.notices.open.get()', 'expected search edit focus'),
-    'search-closing': ('win/host.rs', '&& !(e.role == Desk && self.desk.query_changed(wp, lp))',
-                       '', 'closing swallowed query'),
+    'search-closing': ('win/host.rs', 'None => e.role == Desk && self.desk.query_changed(wp, lp),',
+                       'None => false,', 'closing swallowed query'),
+    'book-closing': ('win/docs.rs', 'EN_CHANGE | EN_MAXTEXT | EN_ERRSPACE',
+                     'EN_MAXTEXT | EN_ERRSPACE', 'stale review: v='),
+    'book-closing-fault': ('win/docs.rs', 'EN_CHANGE | EN_MAXTEXT | EN_ERRSPACE',
+                           'EN_CHANGE', 'input fault ignored:'),
     'search-split': ('win/desk.rs', 'receiver != self.control(RESULTS)', 'receiver == HWND::default()',
                      'split click opened document'),
     'search-root-up': ('win/desk.rs', 'self.outside_list_edge(root, msg);',
@@ -316,7 +341,7 @@ def main():
     names = ['build.py', 'Cargo.toml', 'Cargo.lock', 'tests/contracts.rs']
     names.extend(f'tests/fixtures/{n}.bin' for n in ('a', 'b', 'future'))
     names.extend(f'src/{n}.rs' for n in ('lib', 'main', 'model', 'check_main'))
-    names.extend(f'src/win/{n}.rs' for n in 'mod checks composition parity profile_test raster desk docs explorer glass host layout paint pair search spaces steps workspace workspace_tests notices notice_tests'.split())
+    names.extend(f'src/win/{n}.rs' for n in 'mod checks composition parity profile_test raster desk docs explorer glass host layout paint pair search spaces steps workspace workspace_tests notices notice_tests return_tests mixed_tests'.split())
     original = {name: checked(src / name).read_bytes() for name in names}
     for name, data in original.items():
         path = copy / name

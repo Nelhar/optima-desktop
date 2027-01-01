@@ -681,6 +681,11 @@ impl Docs {
     }
 
     fn invoke(&self, host: &Host, id: i32) {
+        // Both press-time commands and keyboard shortcuts can bypass WM_COMMAND
+        // while EM_GETMODIFY is still on the stack, before modal disablement.
+        if host.closing.get() {
+            return;
+        }
         if !self.ready.get() || !enabled(self.root.get()) {
             return;
         }
@@ -798,6 +803,18 @@ impl Docs {
         false
     }
 
+    // Close confirmation suppresses commands, not revocation of a stale review.
+    pub(super) fn invalidates_review(&self, wp: WPARAM, lp: LPARAM) -> bool {
+        self.book()
+            && (wp.0 & 0xffff) as i32 == DOCUMENT
+            && matches!(
+                ((wp.0 >> 16) & 0xffff) as u32,
+                EN_CHANGE | EN_MAXTEXT | EN_ERRSPACE
+            )
+            && lp.0 != 0
+            && HWND(lp.0 as *mut c_void) == self.control(DOCUMENT)
+    }
+
     pub(super) fn message(&self, host: &Host, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_COMMAND => {
@@ -854,7 +871,11 @@ impl Docs {
             WM_TIMER => {
                 // A modal close confirmation disables its owner. Leave the live run intact
                 // until the user declines (next tick) or Host destroys the document (cleanup).
-                if self.ready.get() && self.book() && enabled(self.root.get()) {
+                if !host.closing.get()
+                    && self.ready.get()
+                    && self.book()
+                    && enabled(self.root.get())
+                {
                     self.finish_review(host, wp.0);
                 }
                 Some(LRESULT(0))

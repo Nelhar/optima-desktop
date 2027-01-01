@@ -10,16 +10,28 @@ const NOTICE_LIST: i32 = 229;
 // Deliver exactly one nested message through our own hidden controls. Never
 // assert or hold a borrow across CallWindowProcW in this test hook.
 fn inject(c: HWND, trigger: u32, receiver: HWND, message: u32, arg: usize, action: impl FnOnce()) {
+    inject_args(c, trigger, receiver, message, (arg, 0), action);
+}
+
+fn inject_args(
+    c: HWND,
+    trigger: u32,
+    receiver: HWND,
+    message: u32,
+    args: (usize, isize),
+    action: impl FnOnce(),
+) {
+    type Event = (u32, HWND, u32, (usize, isize));
     thread_local! {
         static OLD: Cell<WNDPROC>=const{Cell::new(None)};
-        static EVENT: Cell<Option<(u32,HWND,u32,usize)>>=const{Cell::new(None)};
+        static EVENT: Cell<Option<Event>>=const{Cell::new(None)};
     }
     unsafe extern "system" fn hook(c: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-        if let Some((trigger, receiver, message, arg)) = EVENT.get()
+        if let Some((trigger, receiver, message, (arg, param))) = EVENT.get()
             && msg == trigger
         {
             EVENT.take();
-            unsafe { SendMessageW(receiver, message, Some(WPARAM(arg)), None) };
+            unsafe { SendMessageW(receiver, message, Some(WPARAM(arg)), Some(LPARAM(param))) };
         }
         unsafe { CallWindowProcW(OLD.get(), c, msg, w, l) }
     }
@@ -28,7 +40,7 @@ fn inject(c: HWND, trigger: u32, receiver: HWND, message: u32, arg: usize, actio
     let old = unsafe { SetWindowLongPtrW(c, GWLP_WNDPROC, proc) };
     assert_ne!(old, 0);
     OLD.set(unsafe { std::mem::transmute::<isize, WNDPROC>(old) });
-    EVENT.set(Some((trigger, receiver, message, arg)));
+    EVENT.set(Some((trigger, receiver, message, args)));
     action();
     assert_eq!(unsafe { SetWindowLongPtrW(c, GWLP_WNDPROC, old) }, proc);
     OLD.set(None);
@@ -454,6 +466,195 @@ fn check_review_navigation(by_mouse: bool) {
         assert_eq!(desk_from(a, Book), h);
         assert!(!shown(child(h, NOTICE_LIST)));
         assert_unread(h, "0");
+    });
+}
+
+// Synthetic nested edit inside the same EM_GETMODIFY boundary as
+// search_during_close. Operate only on this fixture's hidden controls.
+fn astra_book_start_dirty(a: &Host) -> Rc<host::Entry> {
+    let h = hidden_root(a, Desk);
+    click(h, 202);
+    let book = a.entry(Book).unwrap();
+    let edit = child(book.h, 105);
+    assert!(focus(edit));
+    send(edit, EM_SETSEL, 0, -1);
+    send(edit, EM_REPLACESEL, 1, w!("Alpha").as_ptr() as isize);
+    assert_eq!(get_text(edit), "Alpha");
+    assert_ne!(send(edit, EM_GETMODIFY, 0, 0), 0);
+    a.confirm.set(false);
+    click(book.h, 107);
+    book
+}
+
+fn astra_book_change_during_close(a: &Host, book: &host::Entry) {
+    let b = book.h;
+    let edit = child(b, 105);
+    send(edit, EM_SETSEL, 0, -1);
+    inject(edit, EM_GETMODIFY, edit, WM_CLEAR, 0, || {
+        send(b, WM_CLOSE, 0, 0);
+    });
+    assert!(a.live(book), "expected a declined close");
+    assert_eq!(get_text(edit), "", "fixture did not change the document");
+    assert_ne!(send(edit, EM_GETMODIFY, 0, 0), 0);
+}
+
+#[test]
+fn astra_book_edit_during_declined_close_cancels_pending() {
+    with_desk(|a, h| {
+        let book = astra_book_start_dirty(a);
+        let b = book.h;
+        let doc = book.doc.as_ref().unwrap();
+        let version = doc.review_version();
+        let old = start_review(&book);
+        astra_book_change_during_close(a, &book);
+        let after = doc.review_version();
+        let pending = doc.timer_id();
+        let before = get_text(child(b, 109));
+        send(b, WM_TIMER, old, 0);
+        let report = get_text(child(b, 109));
+        assert_eq!(desk_from(a, Book), h);
+        let badge = get_text(available(h, NOTICE_BUTTON));
+        assert!(
+            after > version && pending == 0 && report == before,
+            "stale review: v={version}->{after} timer={pending} report={report} badge={badge}"
+        );
+        assert_unread(h, "0");
+        click(h, 202);
+        let fresh = start_review(&book);
+        assert_ne!(old, fresh);
+        send(b, WM_TIMER, fresh, 0);
+        assert!(get_text(child(b, 109)).contains("Пустой критерий"));
+        assert_eq!(desk_from(a, Book), h);
+        assert_unread(h, "1");
+    });
+}
+
+#[test]
+fn astra_book_edit_during_declined_close_cancels_question() {
+    with_desk(|a, h| {
+        let book = astra_book_start_dirty(a);
+        let b = book.h;
+        let doc = book.doc.as_ref().unwrap();
+        let version = doc.review_version();
+        click(b, 108);
+        assert!(shown(child(b, 111)));
+        astra_book_change_during_close(a, &book);
+        assert!(!shown(child(b, 111)), "old question still visible");
+        assert!(doc.review_version() > version);
+        assert_eq!(doc.timer_id(), 0);
+        assert_eq!(desk_from(a, Book), h);
+        assert_unread(h, "0");
+        click(h, 202);
+        let fresh = start_review(&book);
+        send(b, WM_TIMER, fresh, 0);
+        assert!(get_text(child(b, 109)).contains("Пустой критерий"));
+        assert_eq!(desk_from(a, Book), h);
+        assert_unread(h, "1");
+    });
+}
+
+#[test]
+fn declined_close_filters_book_commands() {
+    for code in [EN_MAXTEXT, EN_ERRSPACE] {
+        with_desk(|a, h| {
+            let book = astra_book_start_dirty(a);
+            let b = book.h;
+            let doc = book.doc.as_ref().unwrap();
+            let edit = child(b, 105);
+            let timer = start_review(&book);
+            let version = doc.review_version();
+            let deliver = |id: usize, event: u32, src: HWND| {
+                inject_args(
+                    edit,
+                    EM_GETMODIFY,
+                    b,
+                    WM_COMMAND,
+                    (id | ((event as usize) << 16), src.0 as isize),
+                    || {
+                        send(b, WM_CLOSE, 0, 0);
+                    },
+                );
+                assert!(a.live(&book));
+                assert_eq!(get_text(edit), "Alpha");
+                assert_eq!(doc.review_version(), version);
+            };
+            deliver(105, code, child(b, 109));
+            deliver(109, EN_CHANGE, edit);
+            deliver(112, BN_CLICKED, child(b, 112));
+            assert_eq!(doc.timer_id(), timer, "foreign signal or button acted");
+            deliver(105, code, edit);
+            assert_eq!(doc.timer_id(), 0, "input fault ignored: {code}");
+            let status = get_text(child(b, 109));
+            send(b, WM_TIMER, timer, 0);
+            assert_eq!(get_text(child(b, 109)), status);
+            assert_eq!(desk_from(a, Book), h);
+            assert_unread(h, "0");
+        });
+    }
+}
+
+fn pending_across_close(event: u32) {
+    with_desk(|a, h| {
+        let book = astra_book_start_dirty(a);
+        let b = book.h;
+        let doc = book.doc.as_ref().unwrap();
+        let edit = child(b, 105);
+        let timer = start_review(&book);
+        let version = doc.review_version();
+        let (target, args) = if event == WM_TIMER {
+            (b, (timer, 0))
+        } else {
+            (available(b, 112), (1, INSIDE))
+        };
+        inject_args(edit, EM_GETMODIFY, target, event, args, || {
+            send(b, WM_CLOSE, 0, 0);
+        });
+        assert!(a.live(&book));
+        assert_eq!(get_text(edit), "Alpha");
+        assert_eq!(doc.review_version(), version);
+        assert_eq!(
+            doc.timer_id(),
+            timer,
+            "nested event consumed pending review: {event}"
+        );
+        assert_unread(h, "0");
+        for _ in 0..2 {
+            send(b, WM_TIMER, timer, 0);
+        }
+        assert!(get_text(child(b, 109)).contains("Нет пустых критериев"));
+        assert_eq!(desk_from(a, Book), h);
+        assert_unread(h, "1");
+    });
+}
+
+#[test]
+fn declined_close_blocks_nested_button() {
+    pending_across_close(WM_LBUTTONDOWN);
+    pending_across_close(WM_LBUTTONDBLCLK);
+}
+
+#[test]
+fn declined_close_defers_nested_tick() {
+    pending_across_close(WM_TIMER);
+}
+
+#[test]
+fn astra_book_declined_close_without_edit_keeps_pending() {
+    with_desk(|a, h| {
+        let book = astra_book_start_dirty(a);
+        let b = book.h;
+        let doc = book.doc.as_ref().unwrap();
+        let version = doc.review_version();
+        let timer = start_review(&book);
+        send(b, WM_CLOSE, 0, 0);
+        assert!(a.live(&book));
+        assert_eq!(get_text(child(b, 105)), "Alpha");
+        assert_eq!(doc.review_version(), version);
+        assert_eq!(doc.timer_id(), timer);
+        send(b, WM_TIMER, timer, 0);
+        assert!(get_text(child(b, 109)).contains("Нет пустых критериев"));
+        assert_eq!(desk_from(a, Book), h);
+        assert_unread(h, "1");
     });
 }
 

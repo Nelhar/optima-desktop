@@ -105,6 +105,135 @@ class Trace07(unittest.TestCase):
             if noise == 2:
                 self.assertEqual(result['status'], 'not_distinguished_in_both_orders')
 
+    def test_move_requires_first_action_in_each_slot(self):
+        runner = self.comparison()
+        key = 'first_focus_to_frame_ms'
+        rows = [dict(t, kind='move', route='gdi', metrics={key: 3, 'frame_ms': 5})
+                for t in runner['plan']() if t['case'] == 'wide' and t['stage'] in ('aa', 'abba')]
+        self.assertFalse(runner['summarize'](rows, 'wide')[key]['first_action_gate']['veto'])
+        for i in (0, -1):
+            for bad in ({'frame_ms': 5}, {'frame_ms': 5, 'first_focus_to_frame_ns': 3000000}):
+                with self.subTest(i=i, bad=bad), self.assertRaises(ValueError):
+                    runner['summarize']([dict(t, metrics=bad) if t is rows[i] else t for t in rows], 'wide')
+        for row in rows:
+            del row['metrics'][key]
+        with self.assertRaises(ValueError):
+            runner['summarize'](rows, 'wide')
+
+    def test_historical_move_without_gate_is_descriptive_only(self):
+        runner = self.comparison()
+        key = 'first_focus_to_frame_ms'
+        for extra in ({}, {'focus_to_frame_ms': 4}):
+            sample = dict.fromkeys('first_ms second_ms setup_ms warm_ms warm_private warm_ws reset_private reset_ws'.split(), 3)
+            sample.update(extra)
+            rows = [dict(t, kind='move', route='gdi', metrics=sample.copy()) for t in runner['plan']()]
+            stats = runner['summarize'](rows, 'wide')
+            self.assertEqual(stats['first_ms']['a']['n'], 24)
+            self.assertEqual(stats[key]['a']['n'], 0)
+            self.assertEqual(stats[key]['first_action_gate'],
+                             dict(veto=True, budget_ms=None, reasons=['insufficient_data']))
+            self.assertTrue(all(key not in row['metrics'] for row in rows))
+            first = next(t for t in rows if t['stage'] == 'aa' and t['case'] == 'wide')
+            for k in (key, 'first_focus_to_frame_ns'):
+                first['metrics'][k] = 3
+                with self.assertRaises(ValueError):
+                    runner['summarize'](rows, 'wide')
+                del first['metrics'][k]
+
+    def scored_metric_samples(self):
+        bench = self.comparison('bench05.py')
+        warm, _ = decode(f'times 1 1 {[1] * 28} 31 32 33 34\n', 'warm')
+        return {'cold': dict.fromkeys(bench['CORE_METRICS'], 3), 'warm': warm,
+                'move': self.move_sample(3_500_200)}
+
+    def test_scored_metrics_reject_wrong_numeric_types(self):
+        runner = self.comparison()
+        samples = self.scored_metric_samples()
+        for kind, keys in [('cold', ('cpu_ms', 'working_set_peak_bytes')),
+                           ('warm', ('setup_ms', 'warm_private')),
+                           ('move', ('focus_to_frame_ms', 'reset_ws'))]:
+            rows = [dict(t, kind=kind, route='gdi', metrics=samples[kind].copy())
+                    for t in runner['plan']() if t['case'] == 'wide' and t['stage'] in ('aa', 'abba')]
+            for key in keys:
+                invalid = (True, False, '3', [])
+                if not key.endswith('_ms'):
+                    invalid += (3.5,)
+                for value in invalid:
+                    bad = rows[:-1] + [dict(rows[-1], metrics=dict(samples[kind], **{key: value}))]
+                    with self.subTest(kind=kind, key=key, value=value), self.assertRaises(ValueError):
+                        runner['summarize'](bad, 'wide')
+
+    def test_scored_modes_reject_metric_missing_in_every_slot(self):
+        runner = self.comparison()
+        for kind, sample in self.scored_metric_samples().items():
+            rows = [dict(t, kind=kind, route='gdi', metrics=sample.copy())
+                    for t in runner['plan']() if t['case'] == 'wide' and t['stage'] in ('aa', 'abba')]
+            stats = runner['summarize'](rows, 'wide')
+            self.assertEqual(stats, runner['summarize'](rows[::-1], 'wide'))
+            for key in sample.keys() - {'first_focus_to_frame_ns'}:
+                missing = {name: value for name, value in sample.items() if name != key}
+                with self.subTest(kind=kind, key=key), self.assertRaises(ValueError):
+                    runner['summarize']([dict(t, metrics=missing) for t in rows], 'wide')
+
+    def test_move_mixed_precision_and_incomplete_gate(self):
+        runner = self.comparison()
+        ms, ns = 'first_focus_to_frame_ms', 'first_focus_to_frame_ns'
+        for sample in (self.move_sample(3_500_200), {ms: 3.5002, ns: 3_500_200}):
+            rows = [dict(t, kind='move', route='gdi', metrics=sample.copy())
+                    for t in runner['plan']() if t['case'] == 'wide' and t['stage'] in ('aa', 'abba')]
+            complete = runner['summarize'](rows, 'wide')
+            self.assertFalse(complete[ms]['first_action_gate']['veto'])
+            for row in rows[::2]:
+                del row['metrics'][ns]
+            self.assertEqual(runner['summarize'](rows[::-1], 'wide'), complete)
+            rows[0]['metrics'][ms] = None
+            self.assertEqual(runner['summarize'](rows, 'wide')[ms]['first_action_gate'],
+                             dict(veto=True, budget_ms=None, reasons=['insufficient_data']))
+            for value in (True, '3500200', 3_500_201):
+                rows[1]['metrics'][ns] = value
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    runner['summarize'](rows, 'wide')
+
+    def test_move_consumer_keeps_incomplete_veto(self):
+        from contextlib import redirect_stdout
+        import io
+
+        r = self.comparison()
+        writer = self.comparison('bench06.py')['write_summary']
+        key = 'first_focus_to_frame_ms'
+        rows = [dict(v, route=route, kind='move', status='ok', metrics={key: 3})
+                for route in ('gdi', 'glass') for v in r['plan']()
+                if v['stage'] in ('aa', 'abba')]
+        rows[0]['metrics'][key] = None
+        saved = {}
+        r['write_json'] = lambda path, data: saved.update(data)
+        with redirect_stdout(io.StringIO()):
+            writer(r, rows, 'move', Path('unused'))
+        case = rows[0]['case']
+        incomplete = saved['gdi-' + case][key]
+        self.assertIs(incomplete['first_action_gate']['veto'], True)
+        self.assertIn('insufficient_data', incomplete['first_action_gate']['reasons'])
+        self.assertNotIn('distinguish_threshold', incomplete)
+        self.assertIn('distinguish_threshold', saved['glass-' + case][key])
+        saved.clear()
+        r['summarize'] = lambda group, case: {key: {}}
+        with self.assertRaisesRegex(ValueError, 'first_action_gate'):
+            writer(r, rows, 'move', Path('unused'))
+        self.assertFalse(saved)
+
+    def test_move_rejects_boolean_time(self):
+        runner = self.comparison()
+        key = 'first_focus_to_frame_ms'
+        rows = [dict(t, metrics={key: 3}) for t in runner['plan']()]
+        slot = next(t for t in rows if t['case'] == 'wide' and t['order'] == 'AB' and t['host'] == 'B' and t['stage'] == 'abba')
+        for value in (True, False):
+            for raw in ({}, {'first_focus_to_frame_ns': int(value) * 1000000}):
+                slot['metrics'] = {key: value, **raw}
+                with self.subTest(value=value, raw=raw), self.assertRaises(ValueError):
+                    runner['summarize'](rows, 'wide')
+        slot['metrics'] = {key: None}
+        self.assertTrue(runner['summarize'](rows, 'wide')[key]['first_action_gate']['veto'])
+
     def test_archive_pair_identity(self):
         r = self.comparison()
         key = 'first_focus_to_frame_ms'

@@ -87,6 +87,13 @@ win::workspace_tests::notice_tests::broken_layout_blocks_notice_deletion
 win::workspace_tests::notices_remote_dirty_focus_rollback_and_retry
 win::workspace_tests::notice_tests::review_notice_returns_to_live_book_on_other_desk
 win::workspace_tests::notice_tests::review_notice_two_clicks_to_other_desk
+win::workspace_tests::notice_tests::astra_book_edit_during_declined_close_cancels_pending
+win::workspace_tests::notice_tests::astra_book_edit_during_declined_close_cancels_question
+win::workspace_tests::mixed_tests::mixed_held_enter_cannot_follow_notice_after_desk_switch
+win::workspace_tests::notice_tests::declined_close_blocks_nested_button
+win::workspace_tests::notice_tests::declined_close_defers_nested_tick
+win::workspace_tests::notice_tests::astra_book_declined_close_without_edit_keeps_pending
+win::workspace_tests::notice_tests::declined_close_filters_book_commands
 win::workspace_tests::notice_tests::revoked_review_does_not_post_notice
 win::workspace_tests::notice_tests::review_notice_rejects_replacement_book_and_stays_unread
 win::workspace_tests::notices_history_quiet_and_removal
@@ -124,6 +131,13 @@ win::workspace_tests::explorer_escape_before_submit
 win::workspace_tests::explorer_direct_escape_before_submit
 win::workspace_tests::explorer_route_escape_before_submit
 win::workspace_tests::explorer_nested_enter_repeat
+win::workspace_tests::return_tests::o1_escape_hint_follows_only_a_live_remote_book
+win::workspace_tests::return_tests::o1_return_after_preparing_escape
+win::workspace_tests::return_tests::o1_return_after_search_menu_cancel
+win::workspace_tests::return_tests::o1_return_after_downloads_denied_then_accepted
+win::workspace_tests::return_tests::o1_return_after_unconfirmed_downloads_without_retry
+win::workspace_tests::return_tests::o1_return_after_confirmed_desk_two_deletion
+win::workspace_tests::return_tests::o1_return_after_query_roundtrip
 win::workspace_tests::explorer_early_query_blur
 win::workspace_tests::explorer_query_focus_roundtrip
 win::workspace_tests::explorer_cancel_is_not_failure

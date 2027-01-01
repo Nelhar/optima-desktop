@@ -558,11 +558,32 @@ def first_action_gate(aa, ab, ba):
     return dict(veto=bool(reasons), budget_ms=limit / 40_000_000, reasons=reasons)
 
 
+# Formats emitted by bench05 (frame), bench06 (cold/warm/move), and this runner.
+COLD_METRICS = {'frame_ms', 'cpu_ms', 'private_commit_peak_bytes', 'working_set_peak_bytes'}
+FRAME_METRICS = COLD_METRICS | {'private_bytes_live', 'working_set_bytes_live',
+                               'private_commit_peak_live_lower_bound_bytes', 'working_set_peak_live_lower_bound_bytes'}
+WARM_METRICS = {'setup_ms', 'first_ms', 'second_ms', 'warm_ms', 'warm_private',
+                'warm_ws', 'reset_private', 'reset_ws'}
+FIRST_ACTION_MS = 'first_focus_to_frame_ms'
+FIRST_ACTION_NS = 'first_focus_to_frame_ns'
+LEGACY_MOVE_METRICS = WARM_METRICS | {'focus_to_frame_ms'}
+MOVE_METRICS = LEGACY_MOVE_METRICS | {FIRST_ACTION_MS}
+SHORT_MOVE_METRICS = ({FIRST_ACTION_MS}, {FIRST_ACTION_MS, 'frame_ms'})
+METRIC_FORMATS = {
+    'cold': (COLD_METRICS,),
+    'warm': (WARM_METRICS,),
+    'move': (MOVE_METRICS, WARM_METRICS, LEGACY_MOVE_METRICS, *SHORT_MOVE_METRICS),
+    # The untagged runner also accepts the minimal standalone replay fixtures.
+    None: (FRAME_METRICS, {'frame_ms'}, MOVE_METRICS, *SHORT_MOVE_METRICS),
+}
+
+
 def summarize(rows, case):
     scored_stages = ('aa', 'abba')
     expected = {(row['pair'], row['position']): row for row in plan()
                 if row['case'] == case and row['stage'] in scored_stages}
     pair_ids = {pair for pair, _ in expected}
+    formats = set()
     series = None
     samples = {}
     for row in rows:
@@ -598,6 +619,28 @@ def summarize(rows, case):
         require(type(block) is int and block == planned['block']
                 and all(row.get(key) == planned[key] for key in ('stage', 'order', 'host', 'case')),
                 f'{case}: comparison slot {slot!r} does not match the plan')
+        values = row.get('metrics')
+        require(isinstance(values, dict) and values, f'{case}: missing metrics at {slot!r}')
+        names = values.keys() - {FIRST_ACTION_NS}
+        allowed = (FRAME_METRICS,) if comparison is not None else METRIC_FORMATS[kind]
+        require(names in allowed, f'{case}: unexpected metric format at {slot!r}')
+        # Only the optional precision channel can vary within a series.
+        formats.add(frozenset(names))
+        require(len(formats) == 1, f'{case}: inconsistent metrics at {slot!r}')
+        for key in names:
+            value = values[key]
+            types = (int, float) if key.endswith('_ms') else (int,)
+            require(value is None or type(value) in types and 0 <= value < float('inf'),
+                    f'{case}: invalid numeric metric {key} at {slot!r}')
+        if FIRST_ACTION_NS in values:
+            require(FIRST_ACTION_MS in names, f'{case}: missing first action at {slot!r}')
+            ns, ms = values[FIRST_ACTION_NS], values[FIRST_ACTION_MS]
+            require(type(ns) is int and ns >= 0 and (ms is None or ns / 1_000_000 == ms),
+                    f'{case}: inconsistent first-action time at {slot!r}')
+        if kind == 'move' and FIRST_ACTION_MS not in names:
+            # Pre-gate 06/07 archives remain descriptive; never substitute
+            # first_ms or the average of later frames for the missing first action.
+            row = dict(row, metrics=dict(values, first_focus_to_frame_ms=None))
         samples[slot] = row
     require(expected and len(samples) == len(expected), f'{case}: unbalanced comparison')
     groups = {order: {} for order in ('AA', 'AB', 'BA')}

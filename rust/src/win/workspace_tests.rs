@@ -1,8 +1,12 @@
 //! Workspace regressions driven through the hidden 03 Win32 harness.
 use super::Role::{Book, Desk, Receipt};
 use super::checks::{click, send, start};
+#[path = "mixed_tests.rs"]
+mod mixed_tests;
 #[path = "notice_tests.rs"]
 mod notice_tests;
+#[path = "return_tests.rs"]
+mod return_tests;
 use super::*;
 use std::{
     cell::Cell,
@@ -893,6 +897,18 @@ fn explorer_nested_enter_repeat() {
             }
             let source = available(h, if from_list { 227 } else { 226 });
             let list = available(h, 227);
+            assert_eq!(own_focus(a), source);
+            assert_eq!(send(list, LB_GETCURSEL, 0, 0), 1);
+            key(a, VK_RETURN, WM_KEYDOWN, true);
+            key(a, VK_RETURN, WM_KEYUP, false);
+            assert!(
+                a.folders.requests.borrow().is_empty(),
+                "orphan repeat submitted"
+            );
+            assert_eq!(own_focus(a), source);
+            assert_eq!(send(list, LB_GETCURSEL, 0, 0), 1);
+            press(a, VK_RETURN);
+            assert_request(a, 1);
             for cancel in [false, true] {
                 assert_eq!(own_focus(a), source);
                 assert_eq!(send(list, LB_GETCURSEL, 0, 0), 1);
@@ -906,7 +922,16 @@ fn explorer_nested_enter_repeat() {
                         return false;
                     }
                     if cancel {
-                        press(&app, VK_ESCAPE);
+                        let esc = MSG {
+                            hwnd: source,
+                            message: WM_KEYDOWN,
+                            wParam: WPARAM(VK_ESCAPE.0 as usize),
+                            lParam: LPARAM(1),
+                            ..Default::default()
+                        };
+                        if !app.route(&esc) {
+                            return false;
+                        }
                     }
                     true
                 });

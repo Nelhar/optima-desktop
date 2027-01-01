@@ -20,6 +20,24 @@ enum Target {
     Setting(i32),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EscapeHint {
+    epoch: u64,
+    desk: u8,
+    book_desk: u8,
+}
+
+impl EscapeHint {
+    fn remote_book(host: &Host) -> Option<Self> {
+        let book = host.entry(Role::Book)?;
+        (host.live(&book) && !host.here(&book)).then(|| Self {
+            epoch: book.epoch,
+            desk: host.space_number(),
+            book_desk: host.document_space(Role::Book),
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Search {
     pub(super) open: Cell<bool>,
@@ -33,6 +51,7 @@ pub(super) struct Search {
     pub(super) gesture: Cell<u64>,
     dirty: Cell<bool>,
     posted: Cell<bool>,
+    escape_hint: Cell<Option<EscapeHint>>,
 }
 
 impl Search {
@@ -54,8 +73,13 @@ impl Search {
         self.folder_pending.set(false);
         self.dirty.set(false);
         self.posted.set(false);
+        self.clear_escape_hint();
         self.cancel_click();
         self.rows.borrow_mut().clear();
+    }
+
+    pub(super) fn clear_escape_hint(&self) {
+        self.escape_hint.set(None);
     }
 
     pub(super) fn hint(&self) -> &'static str {
@@ -280,6 +304,47 @@ impl Desk {
         }
     }
 
+    fn show_escape_hint(&self, host: &Host, token: (HWND, u64)) {
+        let Some(hint) = EscapeHint::remote_book(host) else {
+            return;
+        };
+        let label = self.control(STATUS);
+        if !self.ready_for(token)
+            || !alive(label)
+            || get_text(label) != self.neutral_status()
+            || !self.ready_for(token)
+            || !self.layout_ok.get()
+            || self.placing.get()
+            || self.view().1
+            || self.search.open.get()
+            || self.notices.open.get()
+            || !self.available(SEARCH)
+            || focused() != self.control(SEARCH)
+            || host.active() != Some(Role::Desk)
+            || EscapeHint::remote_book(host) != Some(hint)
+        {
+            return;
+        }
+        let text = format!(
+            "Книга открыта на столе {}. Найдите её через «Поиск».",
+            hint.book_desk
+        );
+        self.status(&text);
+        // WM_SETTEXT can re-enter; mark only the status that actually survived.
+        if get_text(label) == text && self.ready_for(token) {
+            self.search.escape_hint.set(Some(hint));
+            self.sync_escape_hint(host);
+        }
+    }
+
+    pub(super) fn sync_escape_hint(&self, host: &Host) {
+        if let Some(hint) = self.search.escape_hint.get()
+            && EscapeHint::remote_book(host) != Some(hint)
+        {
+            self.status("");
+        }
+    }
+
     pub(super) fn filter_search(&self, host: &Host) {
         let s = &self.search;
         if !s.open.get() {
@@ -498,7 +563,9 @@ impl Desk {
         }
         if k == VK_ESCAPE.0 {
             if !repeated(msg.lParam) {
+                let token = self.token();
                 self.close_search(true);
+                self.show_escape_hint(host, token);
             }
             return Some(true);
         }

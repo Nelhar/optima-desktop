@@ -176,17 +176,23 @@ def run(b, r, api, dest, mode, paths, inputs, locate_role, control):
     print('Completed', len(rows), 'processes including reference')
     if mode == 'locate':
         return
+    write_summary(r, rows, mode, dest)
+
+
+def write_summary(r, rows, mode, dest):
     summary = {}
     for route in ['gdi', 'glass']:
         for case in r['FRAMES']:
             group = [v for v in rows if v['route'] == route and v['case'] == case]
             stats = r['summarize'](group, case)
             if mode == 'move':
-                gate = stats['first_focus_to_frame_ms']['first_action_gate']
+                gate = stats.get('first_focus_to_frame_ms', {}).get('first_action_gate')
+                r['require'](isinstance(gate, dict) and isinstance(gate.get('veto'), bool),
+                             'Missing or invalid first_action_gate')
                 print(route, case, 'first_action_gate', gate)
             if mode in ('warm', 'move'):
                 for metric, value in stats.items():
-                    if not metric.endswith('_ms'):
+                    if not metric.endswith('_ms') or value['status'] == 'insufficient_complete_pairs_or_zero_baseline':
                         continue
                     if value['status'] in ('higher_in_both_orders', 'lower_in_both_orders', 'repeated_regression_review_before_advancing'):
                         delta = [abs(value[k]['median']) for k in ['ab_b_minus_a', 'ba_b_minus_a']]

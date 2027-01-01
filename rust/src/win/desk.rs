@@ -392,9 +392,13 @@ impl Desk {
     }
 
     pub(super) fn sync_windows(&self, host: &Host) {
+        let token = self.token();
         self.sync_document_windows(host);
         if self.ready.get() {
             self.sync_notice_book(host);
+        }
+        if self.ready_for(token) {
+            self.sync_escape_hint(host);
         }
     }
 
@@ -729,15 +733,23 @@ impl Desk {
         accepted
     }
 
+    fn neutral_status(&self) -> &'static str {
+        if self.available(TILE_BOOK) || self.available(TILE_RECEIPT) {
+            "Щёлкните дважды или нажмите Enter, чтобы открыть."
+        } else {
+            ""
+        }
+    }
+
     fn status(&self, text: &str) {
+        self.search.clear_escape_hint();
         let status = self.control(STATUS);
         if alive(status) {
-            let text =
-                if text.is_empty() && (self.available(TILE_BOOK) || self.available(TILE_RECEIPT)) {
-                    "Щёлкните дважды или нажмите Enter, чтобы открыть."
-                } else {
-                    text
-                };
+            let text = if text.is_empty() {
+                self.neutral_status()
+            } else {
+                text
+            };
             set_text(status, text);
             invalidate(status);
         }
