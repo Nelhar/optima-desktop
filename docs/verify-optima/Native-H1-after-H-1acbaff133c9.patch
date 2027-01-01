@@ -1,0 +1,217 @@
+diff --git a/rust/build.py b/rust/build.py
+index 2d6aecc..9a2e690 100644
+--- a/rust/build.py
++++ b/rust/build.py
+@@ -145,6 +145,7 @@ win::workspace_tests::return_tests::o1_return_after_query_roundtrip
+ win::workspace_tests::return_tests::h_resume_from_island_after_escape_before_enter
+ win::checks::h_clean_start
+ win::workspace_tests::studio_tests::h_native_journey
++win::workspace_tests::studio_tests::h_changed_query_rejects_old_release_and_accepts_fresh_click
+ win::workspace_tests::studio_tests::h_stale_press_must_not_reopen_closed_editor
+ win::workspace_tests::studio_tests::h_local_downloads_cancel_and_fresh_keyboard_choice
+ win::workspace_tests::move_new_tests::move_new_keeps_source_active_and_preserves_open_editor
+diff --git a/rust/controls.py b/rust/controls.py
+index 9792f83..42c60ee 100644
+--- a/rust/controls.py
++++ b/rust/controls.py
+@@ -11,6 +11,15 @@ import sys
+ 
+ 
+ CASES = {
++    'h-generation': ('win/studio.rs', 'epoch: a.entry(Book).map(|w| w.epoch),',
++                     'epoch: None,', 'old press reopened editor'),
++    'h-amount': ('win/studio.rs', 'format!("К оплате: {}", b.amount)',
++                 'format!("К оплате: {}", "999 ₽")', 'wrong December amount'),
++    'h-label': ('win/studio.rs', 'if get_text(h) != s {',
++                'if get_text(h) != s && !(s == "Требования" && get_text(h).contains("Стол")) {',
++                'stale editor badge'),
++    'h-query': ('win/studio.rs', 'query_revision: a.studio.query_revision.get(),',
++                'query_revision: 0,', 'stale search release opened a result'),
+     'nested-escape': ('win/search.rs', 'self.search.selection.set(Selection::Selecting);',
+                       'self.search.selection.set(Selection::Idle);',
+                       'old mouse release submitted Downloads after a nested Esc'),
+@@ -320,6 +329,16 @@ CASES = {
+ }
+ 
+ 
++for _id, _action, _reason in [
++    ('h-input', 'focus(child(a.root(Book), 113));', 'wrong input target'),
++    ('h-double', 'a.activate_search(Book, epoch);', 'duplicate activation'),
++    ('h-draft', 'set_text(child(a.root(Book), 105), "");', 'lost draft'),
++]:
++    _resume = '&& a.activate_search(Book, epoch) {'
++    CASES[_id] = ('win/studio.rs', _resume,
++                  _resume + ' if epoch.is_some() { ' + _action + ' }', _reason)
++
++
+ def expected_count(case):
+     return 10 if case == 'missing-parity' else 1
+ 
+@@ -349,6 +368,7 @@ def main():
+     names.extend(f'tests/fixtures/{n}.bin' for n in ('a', 'b', 'future'))
+     names.extend(f'src/{n}.rs' for n in ('lib', 'main', 'model', 'check_main'))
+     names.extend(f'src/win/{n}.rs' for n in 'mod checks composition parity profile_test raster desk docs explorer glass host layout paint pair search spaces steps workspace workspace_tests notices notice_tests return_tests mixed_tests'.split())
++    names.extend(f'src/win/{n}.rs' for n in 'studio studio_tests studio_paint vista move_new_tests receipts'.split())
+     original = {name: checked(src / name).read_bytes() for name in names}
+     for name, data in original.items():
+         path = copy / name
+@@ -384,6 +404,16 @@ def main():
+             result = proc.stdout.decode('utf-8', 'replace')
+             if case in CASES:
+                 path.write_bytes(original[name])
++                if case.startswith('h-'):
++                    test = {'h-generation': 'h_stale_press_must_not_reopen_closed_editor',
++                            'h-label': 'h_stale_press_must_not_reopen_closed_editor',
++                            'h-query': 'h_changed_query_rejects_old_release_and_accepts_fresh_click',
++                            }.get(case, 'h_native_journey')
++                    full = 'win::workspace_tests::studio_tests::' + test
++                    block = result.partition("thread '" + full + "'")[2].split('----', 1)[0]
++                    if (proc.returncode != 101 or full + ' ... FAILED' not in result
++                            or 'panicked at' not in block or required not in block):
++                        sys.exit(f'{case}: wrong failure site. See {work}/{case}.txt')
+                 if proc.returncode == 0 or required not in result or 'could not compile' in result:
+                     sys.exit(f'{case}: expected refusal not verified. See {work}/{case}.txt')
+                 log(f'{case}: rejected ({proc.returncode}): {required}')
+diff --git a/rust/src/win/studio.rs b/rust/src/win/studio.rs
+index bd3e45a..619038c 100644
+--- a/rust/src/win/studio.rs
++++ b/rust/src/win/studio.rs
+@@ -40,12 +40,14 @@ enum View {
+ struct Stamp {
+     epoch: Option<u64>,
+     revision: u64,
++    query_revision: u64,
+ }
+ impl Stamp {
+     fn of(a: &Host) -> Self {
+         Self {
+             epoch: a.entry(Book).map(|w| w.epoch),
+             revision: a.space_revision(),
++            query_revision: a.studio.query_revision.get(),
+         }
+     }
+ }
+@@ -57,6 +59,7 @@ pub(super) struct Studio {
+     bill: Cell<Option<u32>>,
+     menu: Cell<Stamp>,
+     press: Cell<Option<(HWND, Stamp)>>,
++    query_revision: Cell<u64>,
+     query_font: Cell<HFONT>,
+     dpi: Cell<u32>,
+     busy: Cell<bool>,
+@@ -483,15 +486,20 @@ impl Studio {
+                     return Some(LRESULT(0));
+                 }
+                 if id == QUERY && code == EN_CHANGE {
++                    // RESULT reuses one HWND even across a query A -> B -> A.
++                    self.query_revision
++                        .set(self.query_revision.get().wrapping_add(1));
+                     self.layout(a);
+                 } else if code == BN_CLICKED && id != QUERY {
+-                    let valid = self
+-                        .press
+-                        .take()
+-                        .is_none_or(|(target, stamp)| target != c || stamp == Stamp::of(a));
+-                    if valid {
+-                        self.act(a, id);
++                    if let Some((target, stamp)) = self.press.get()
++                        && target == c
++                    {
++                        self.press.set(None);
++                        if stamp != Stamp::of(a) {
++                            return Some(LRESULT(0));
++                        }
+                     }
++                    self.act(a, id);
+                 }
+             }
+             WM_CONTEXTMENU
+diff --git a/rust/src/win/studio_tests.rs b/rust/src/win/studio_tests.rs
+index 1a4deb4..c2e07b4 100644
+--- a/rust/src/win/studio_tests.rs
++++ b/rust/src/win/studio_tests.rs
+@@ -51,7 +51,11 @@ fn h_native_journey() {
+         }
+         let receipt = a.entry(Receipt).unwrap();
+         assert_eq!(a.active(), Some(Receipt));
+-        assert!(get_text(child(receipt.h, 103)).contains("1 260 ₽"));
++        assert_eq!(
++            get_text(child(receipt.h, 103)),
++            "К оплате: 1 260 ₽",
++            "wrong December amount"
++        );
+         assert!(get_text(child(receipt.h, 104)).contains("15 января"));
+         sample(&a, Receipt, "03-receipt");
+         assert!(a.activate(Desk));
+@@ -112,10 +116,11 @@ fn h_native_journey() {
+         } else {
+             press(&a, 302);
+         }
+-        assert_eq!(a.activations.get(), before + 1);
++        assert_eq!(a.activations.get(), before + 1, "duplicate activation");
+         assert!(a.live(&b) && a.live(&receipt));
+         assert_eq!(a.space_number(), 2);
+-        assert_eq!(own_focus(&a), e);
++        assert_eq!(own_focus(&a), e, "wrong input target");
++        assert_eq!(get_text(e), text, "lost draft");
+         assert_eq!(send(e, EM_GETSEL, 0, 0), caret);
+         queue(&a, own_focus(&a), WM_CHAR, 33, 1);
+         assert_eq!(
+@@ -182,14 +187,55 @@ fn h_stale_press_must_not_reopen_closed_editor() {
+     let old = a.entry(Book).unwrap();
+     assert!(a.activate(Desk));
+     let tile = available(h, 302);
++    assert!(get_text(tile).contains("Стол 1"));
+     queue(&a, tile, WM_LBUTTONDOWN, 1, INSIDE);
+     assert!(a.close(&old));
+-    assert_eq!(get_text(tile), "Требования");
++    assert_eq!(get_text(tile), "Требования", "stale editor badge");
+     queue(&a, tile, WM_LBUTTONUP, 0, INSIDE);
+-    assert!(a.entry(Book).is_none());
++    assert!(a.entry(Book).is_none(), "old press reopened editor");
+     press(&a, 302);
+     let fresh = a.entry(Book).unwrap();
+     assert_ne!(fresh.epoch, old.epoch);
+     assert_eq!(own_focus(&a), child(fresh.h, 105));
+     a.shutdown();
+ }
++
++#[test]
++fn h_changed_query_rejects_old_release_and_accepts_fresh_click() {
++    for back in [false, true] {
++        let a = Host::new(true, Default::default()).unwrap();
++        a.pilot.set(true);
++        assert!(a.start());
++        let h = hidden_root(&a, Desk);
++        key_h(&a, 0x72);
++        let query = available(h, 309);
++        set_text(query, "загрузки");
++        let result = available(h, 315);
++        assert!(get_text(result).contains("Загрузки"));
++        let before = a.activations.get();
++        queue(&a, result, WM_LBUTTONDOWN, 1, INSIDE);
++        set_text(query, "требования");
++        assert!(get_text(result).contains("Требования"));
++        if back {
++            set_text(query, "загрузки");
++            assert!(get_text(result).contains("Загрузки"));
++        }
++        queue(&a, result, WM_LBUTTONUP, 0, INSIDE);
++        assert!(
++            a.entry(Book).is_none() && !shown(child(h, 310)) && shown(result),
++            "stale search release opened a result: book={}, back={back}",
++            a.entry(Book).is_some()
++        );
++        assert_eq!(a.activations.get(), before);
++        press(&a, 315);
++        if back {
++            assert_eq!(own_focus(&a), available(h, 310));
++        } else {
++            assert_eq!(a.active(), Some(Book));
++            assert_eq!(own_focus(&a), child(a.root(Book), 105));
++        }
++        assert_eq!(a.pilot_calls.get(), 0);
++        assert!(a.folders.requests.borrow().is_empty());
++        a.shutdown();
++    }
++}

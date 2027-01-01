@@ -1,0 +1,3105 @@
+diff --git a/rust/build.py b/rust/build.py
+index 3f1a1a1..2d6aecc 100644
+--- a/rust/build.py
++++ b/rust/build.py
+@@ -99,6 +99,7 @@ win::workspace_tests::notice_tests::review_notice_rejects_replacement_book_and_s
+ win::workspace_tests::notices_history_quiet_and_removal
+ win::workspace_tests::notices_cancel_and_refresh_invalidate_click
+ win::workspace_tests::notices_reject_failed_and_unchanged_settings
++win::workspace_tests::notice_tests::astra_downloads_escape_during_mouse_selection
+ win::workspace_tests::notice_tests::astra_search_cancel_in_selection_parent
+ win::workspace_tests::notice_tests::astra_search_cancel_in_selection_list
+ win::workspace_tests::notice_tests::astra_search_change_under_mouse_does_not_redirect
+@@ -131,6 +132,9 @@ win::workspace_tests::explorer_escape_before_submit
+ win::workspace_tests::explorer_direct_escape_before_submit
+ win::workspace_tests::explorer_route_escape_before_submit
+ win::workspace_tests::explorer_nested_enter_repeat
++win::workspace_tests::return_tests::pilot_counter_only
++win::workspace_tests::return_tests::astra_o1_escape_before_enter
++win::workspace_tests::return_tests::astra_o1_replace_selection_after_cancel
+ win::workspace_tests::return_tests::o1_escape_hint_follows_only_a_live_remote_book
+ win::workspace_tests::return_tests::o1_return_after_preparing_escape
+ win::workspace_tests::return_tests::o1_return_after_search_menu_cancel
+@@ -138,6 +142,17 @@ win::workspace_tests::return_tests::o1_return_after_downloads_denied_then_accept
+ win::workspace_tests::return_tests::o1_return_after_unconfirmed_downloads_without_retry
+ win::workspace_tests::return_tests::o1_return_after_confirmed_desk_two_deletion
+ win::workspace_tests::return_tests::o1_return_after_query_roundtrip
++win::workspace_tests::return_tests::h_resume_from_island_after_escape_before_enter
++win::checks::h_clean_start
++win::workspace_tests::studio_tests::h_native_journey
++win::workspace_tests::studio_tests::h_stale_press_must_not_reopen_closed_editor
++win::workspace_tests::studio_tests::h_local_downloads_cancel_and_fresh_keyboard_choice
++win::workspace_tests::move_new_tests::move_new_keeps_source_active_and_preserves_open_editor
++win::workspace_tests::move_new_tests::move_new_pair_restore_refusal_does_not_create_desk
++win::workspace_tests::move_new_tests::move_new_does_not_move_replacement_for_stale_entry
++win::workspace_tests::move_new_tests::move_new_at_limit_does_not_change_ownership_or_revision
++win::receipts::tests::receipts_follow_ids_after_reorder_and_field_changes
++win::receipts::tests::receipts_reject_missing_and_duplicate_ids
+ win::workspace_tests::explorer_early_query_blur
+ win::workspace_tests::explorer_query_focus_roundtrip
+ win::workspace_tests::explorer_cancel_is_not_failure
+diff --git a/rust/compare.py b/rust/compare.py
+index 7620f11..be40e3c 100644
+--- a/rust/compare.py
++++ b/rust/compare.py
+@@ -621,6 +621,11 @@ def summarize(rows, case):
+                 f'{case}: comparison slot {slot!r} does not match the plan')
+         values = row.get('metrics')
+         require(isinstance(values, dict) and values, f'{case}: missing metrics at {slot!r}')
++        # bench05 projects a failed pair without status, with all values absent.
++        if 'error' in row or 'reason' in row:
++            require(comparison is not None and 'status' not in row
++                    and all(v is None for v in values.values()),
++                    f'{case}: failed measurement with live metrics at {slot!r}')
+         names = values.keys() - {FIRST_ACTION_NS}
+         allowed = (FRAME_METRICS,) if comparison is not None else METRIC_FORMATS[kind]
+         require(names in allowed, f'{case}: unexpected metric format at {slot!r}')
+@@ -632,6 +637,12 @@ def summarize(rows, case):
+             types = (int, float) if key.endswith('_ms') else (int,)
+             require(value is None or type(value) in types and 0 <= value < float('inf'),
+                     f'{case}: invalid numeric metric {key} at {slot!r}')
++        # The first focus interval includes the entire second frame (bench06.decode).
++        first = values.get(FIRST_ACTION_MS)
++        if first is not None:
++            frame = values.get('second_ms')
++            require(first > 0 and ('second_ms' not in values or frame is not None and 0 < frame <= first),
++                    f'{case}: impossible first focus interval at {slot!r}')
+         if FIRST_ACTION_NS in values:
+             require(FIRST_ACTION_MS in names, f'{case}: missing first action at {slot!r}')
+             ns, ms = values[FIRST_ACTION_NS], values[FIRST_ACTION_MS]
+diff --git a/rust/controls.py b/rust/controls.py
+index 12717cb..9792f83 100644
+--- a/rust/controls.py
++++ b/rust/controls.py
+@@ -11,6 +11,9 @@ import sys
+ 
+ 
+ CASES = {
++    'nested-escape': ('win/search.rs', 'self.search.selection.set(Selection::Selecting);',
++                      'self.search.selection.set(Selection::Idle);',
++                      'old mouse release submitted Downloads after a nested Esc'),
+     'book-nested-button': ('win/docs.rs', 'if host.closing.get() {', 'if false {',
+                            'nested event consumed pending review: 513'),
+     'book-nested-tick': ('win/docs.rs', 'if !host.closing.get()', 'if true',
+@@ -317,6 +320,10 @@ CASES = {
+ }
+ 
+ 
++def expected_count(case):
++    return 10 if case == 'missing-parity' else 1
++
++
+ def main():
+     parser = argparse.ArgumentParser()
+     for key in ('rust-bin', 'llvm-bin', 'registry'):
+@@ -367,8 +374,7 @@ def main():
+                 name = 'src/' + module
+                 path = checked(copy / name)
+                 content = original[name].decode().replace('\r\n', '\n')
+-                expected_count = 10 if case == 'missing-parity' else 1
+-                if content.count(before) != expected_count:
++                if content.count(before) != expected_count(case):
+                     sys.exit(f'{case}: ambiguous mutation')
+                 path.write_bytes(content.replace(before, after).encode())
+             proc = subprocess.run(cmd, env=env, cwd=work, stdout=subprocess.PIPE,
+diff --git a/rust/src/win/checks.rs b/rust/src/win/checks.rs
+index bc4114b..6eef671 100644
+--- a/rust/src/win/checks.rs
++++ b/rust/src/win/checks.rs
+@@ -28,6 +28,20 @@ pub(super) fn start() -> std::rc::Rc<Host> {
+     }
+     app
+ }
++#[test]
++fn h_clean_start() {
++    let app = Host::new(true, Default::default()).unwrap();
++    app.pilot.set(true);
++    assert!(app.start());
++    let initial = (
++        app.active(),
++        alive(app.root(Book)),
++        alive(app.root(Receipt)),
++    );
++    app.shutdown();
++    assert_eq!(initial, (Some(Desk), false, false));
++}
++
+ #[test]
+ fn documents_desk_and_live_edit() {
+     let app = start();
+diff --git a/rust/src/win/desk.rs b/rust/src/win/desk.rs
+index 77cf57d..df8ae60 100644
+--- a/rust/src/win/desk.rs
++++ b/rust/src/win/desk.rs
+@@ -1047,6 +1047,11 @@ impl Desk {
+ 
+     fn report_folder(&self, place: Place, outcome: Outcome) {
+         let message = match outcome {
++            Outcome::Recorded(n) => {
++                self.status(&format!("{}: только на стенде · {n}", place.title()));
++                return;
++            }
++            #[cfg(test)]
+             Outcome::Accepted => "запрос передан",
+             Outcome::Denied => "доступ запрещён",
+             Outcome::Unavailable => "недоступно",
+diff --git a/rust/src/win/docs.rs b/rust/src/win/docs.rs
+index 7f00d98..a6f59e1 100644
+--- a/rust/src/win/docs.rs
++++ b/rust/src/win/docs.rs
+@@ -95,6 +95,7 @@ impl ReviewState {
+ }
+ 
+ pub(super) struct Docs {
++    studio: Cell<bool>,
+     role: Role,
+     root: Cell<HWND>,
+     controls: Cell<[HWND; COUNT]>,
+@@ -114,6 +115,7 @@ pub(super) struct Docs {
+ impl Docs {
+     pub(super) fn new(role: Role) -> Self {
+         Self {
++            studio: Cell::new(false),
+             role,
+             root: Cell::new(HWND::default()),
+             controls: Cell::new([HWND::default(); COUNT]),
+@@ -188,7 +190,12 @@ impl Docs {
+     }
+ 
+     fn button(&self, id: i32, text: &str) -> bool {
+-        self.add(id, "BUTTON", text, BUTTON_STYLE, 0)
++        let style = if self.studio.get() {
++            WS_TABSTOP.0 | BS_OWNERDRAW as u32
++        } else {
++            BUTTON_STYLE
++        };
++        self.add(id, "BUTTON", text, style, 0)
+     }
+ 
+     fn label(&self, id: i32, text: &str) -> bool {
+@@ -200,6 +207,7 @@ impl Docs {
+             return false;
+         }
+         self.root.set(root);
++        self.studio.set(_host.studio.on.get());
+         // Creation order is Tab order, not numeric ID order.
+         if !(self.button(SIDE, "Рядом")
+             && self.button(RESTORE, "Вернуть как было")
+@@ -209,7 +217,11 @@ impl Docs {
+             return false;
+         }
+         if self.book() {
+-            let edge = WS_EX_CLIENTEDGE.0;
++            let edge = if self.studio.get() {
++                0
++            } else {
++                WS_EX_CLIENTEDGE.0
++            };
+             if !(self.label(HEADING, "Критерии приёмки")
+                 && self.label(
+                     HINT,
+@@ -218,7 +230,7 @@ impl Docs {
+                 && self.add(
+                     DOCUMENT,
+                     "EDIT",
+-                    EXAMPLE,
++                    if self.studio.get() { "" } else { EXAMPLE },
+                     EDIT_STYLE | ES_WANTRETURN as u32,
+                     edge,
+                 )
+@@ -258,6 +270,17 @@ impl Docs {
+             }
+             self.last_focus.set(self.control(SIDE));
+         }
++        if self.studio.get() {
++            set_text(self.control(RESTORE), "Завершить «Рядом»");
++            set_text(self.control(DESKTOP), "К столу");
++            if self.book() {
++                set_text(self.control(HEADING), "Требования");
++                set_text(self.control(HINT), "Черновик   /   Правки до выхода");
++            } else {
++                set_text(self.control(HEADING), "");
++                set_text(self.control(HINT), "");
++            }
++        }
+         self.scale_fonts(dpi);
+         let ok = self.root.get() == root;
+         self.ready.set(ok);
+@@ -300,6 +323,41 @@ impl Docs {
+             place(right, margin + half + gap, y, width - half - gap, row);
+         };
+         let unit = (width - 2 * gap).max(0);
++        if self.studio.get() {
++            let base = client.bottom - row - margin;
++            place(SIDE, margin, base, unit / 4, row);
++            place(RESTORE, margin + unit / 4 + gap, base, unit / 2, row);
++            place(
++                DESKTOP,
++                margin + 3 * unit / 4 + gap * 2,
++                base,
++                unit / 4,
++                row,
++            );
++            full(PLACEMENT, base - p(33), p(30));
++            if !self.book() {
++                full(REPORT, p(22), p(36));
++                full(HEADING, p(71), p(50));
++                full(HINT, p(126), p(38));
++                return;
++            }
++            full(HEADING, p(17), p(32));
++            full(HINT, p(53), p(28));
++            let expanded = shown(self.control(REPORT));
++            let action = base - p(76);
++            let tool = if expanded {
++                action - p(116)
++            } else {
++                action + p(33)
++            };
++            full(DOCUMENT, p(90), tool - p(130));
++            full(VERSION, tool - p(30), p(23));
++            split(TOOL, CHECK, tool);
++            full(REPORT, tool + p(37), p(71));
++            split(DENY, ALLOW, action);
++            place(WITHDRAW, margin, action, half, row);
++            return;
++        }
+         let (primary, back) = (unit / 4, unit * 41 / 100);
+         place(SIDE, margin, margin, primary, row);
+         place(RESTORE, margin + primary + gap, margin, back, row);
+@@ -502,6 +560,17 @@ impl Docs {
+         }
+         // SAFETY: only our own action buttons are shown/hidden, without activation.
+         unsafe {
++            if self.studio.get() {
++                let _ = ShowWindow(
++                    report,
++                    if connected || fault.is_some() {
++                        SW_SHOWNA
++                    } else {
++                        SW_HIDE
++                    },
++                );
++                let _ = ShowWindow(check, if connected { SW_SHOWNA } else { SW_HIDE });
++            }
+             for (hwnd, visible) in [(deny, asking), (allow, asking), (withdraw, pending)] {
+                 let _ = ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
+             }
+@@ -817,6 +886,14 @@ impl Docs {
+ 
+     pub(super) fn message(&self, host: &Host, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+         match msg {
++            WM_DRAWITEM if self.studio.get() && lp.0 != 0 => {
++                // SAFETY: synchronous owner-draw notification from a child control.
++                let item = unsafe {
++                    (lp.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT).read_unaligned()
++                };
++                super::studio::button(&item, self.font_dpi.get().unwrap_or(96), None);
++                Some(LRESULT(1))
++            }
+             WM_COMMAND => {
+                 let id = (wp.0 & 0xffff) as i32;
+                 let code = ((wp.0 >> 16) & 0xffff) as u32;
+@@ -843,13 +920,21 @@ impl Docs {
+                                 self.cancel_review(READY);
+                                 self.cancel_space();
+                             }
+-                            EN_CHANGE => self.edited(),
++                            EN_CHANGE => {
++                                self.edited();
++                                if self.studio.get() {
++                                    host.studio.layout(host);
++                                }
++                            }
+                             EN_KILLFOCUS => self.edit_keys.set(0),
+                             _ => {}
+                         }
+                     } else if code == BN_CLICKED && self.button_id(from) == Some(id) {
+                         self.cancel_space();
+                         self.invoke(host, id);
++                        if self.studio.get() && id == TOOL {
++                            self.resize(host, self.font_dpi.get().unwrap_or(96), true);
++                        }
+                     }
+                 }
+                 Some(LRESULT(0))
+diff --git a/rust/src/win/explorer.rs b/rust/src/win/explorer.rs
+index d6bb6e9..aeff859 100644
+--- a/rust/src/win/explorer.rs
++++ b/rust/src/win/explorer.rs
+@@ -31,7 +31,7 @@ use windows::{
+     core::HRESULT,
+ };
+ 
+-#[cfg(not(test))]
++#[cfg(any())]
+ use windows::{
+     Win32::{
+         Foundation::{ERROR_SUCCESS, GetLastError, SetLastError},
+@@ -82,13 +82,15 @@ impl Place {
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub(super) enum Outcome {
+     Cancelled,
++    Recorded(u64),
++    #[cfg(test)]
+     Accepted,
+     Denied,
+     Unavailable,
+     Unconfirmed,
+ }
+ 
+-#[cfg(not(test))]
++#[cfg(any())]
+ #[link(name = "shell32")]
+ unsafe extern "system" {
+     // Keep ownership of any PIDL returned on failure; the Result binding discards it.
+@@ -105,10 +107,10 @@ unsafe extern "system" {
+     fn shell_execute_ex(info: *mut SHELLEXECUTEINFOW) -> BOOL;
+ }
+ 
+-#[cfg(not(test))]
++#[cfg(any())]
+ struct Sta;
+ 
+-#[cfg(not(test))]
++#[cfg(any())]
+ impl Drop for Sta {
+     fn drop(&mut self) {
+         // SAFETY: this guard balances one successful CoInitializeEx on this thread.
+@@ -116,10 +118,10 @@ impl Drop for Sta {
+     }
+ }
+ 
+-#[cfg(not(test))]
++#[cfg(any())]
+ struct Pidl(*mut ITEMIDLIST);
+ 
+-#[cfg(not(test))]
++#[cfg(any())]
+ impl Drop for Pidl {
+     fn drop(&mut self) {
+         // SAFETY: the PIDL output is either null or uniquely owned task memory from the Shell.
+@@ -144,7 +146,7 @@ fn failure(code: HRESULT) -> Outcome {
+     }
+ }
+ 
+-#[cfg(not(test))]
++#[cfg(any())]
+ pub(super) fn open(owner: HWND, place: Place, valid: impl Fn() -> bool) -> Outcome {
+     // SAFETY: no reserved pointer; this initializes COM only on the current UI thread.
+     let status = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+@@ -211,7 +213,6 @@ fn handoff(
+     submit(&mut info)
+ }
+ 
+-#[cfg(test)]
+ pub(super) fn probe(
+     owner: HWND,
+     place: Place,
+@@ -253,7 +254,7 @@ pub(super) fn probe(
+     )
+ }
+ 
+-#[cfg(not(test))]
++#[cfg(any())]
+ unsafe fn execute(info: &mut SHELLEXECUTEINFOW) -> Outcome {
+     // SAFETY: caller supplies a writable structure, static verb and live absolute PIDL.
+     let error = unsafe {
+diff --git a/rust/src/win/host.rs b/rust/src/win/host.rs
+index dd92d7b..5e4e793 100644
+--- a/rust/src/win/host.rs
++++ b/rust/src/win/host.rs
+@@ -76,12 +76,15 @@ impl Entry {
+         let (dpi, ok) = (self.dpi.get(), self.frame_ok.get());
+         match &self.doc {
+             Some(d) => d.resize(app, dpi, ok),
++            None if app.studio.on.get() => app.studio.layout(app),
+             None => app.desk.resize(app, dpi, ok),
+         }
+     }
+     fn target(&self, app: &Host, from: Role) -> HWND {
+         match &self.doc {
++            Some(_) if app.studio.on.get() && self.role == Book => child(self.h, 105),
+             Some(d) => d.return_target(),
++            None if app.studio.on.get() => child(self.h, 301),
+             None => app.desk.return_target(from),
+         }
+     }
+@@ -113,6 +116,9 @@ pub(super) struct FolderProbe {
+ }
+ 
+ pub(super) struct Host {
++    pub studio: studio::Studio,
++    pub pilot: Cell<bool>,
++    pub pilot_calls: Cell<u64>,
+     #[cfg(test)]
+     pub folders: FolderProbe,
+     spaces: Cell<spaces::Spaces>,
+@@ -149,6 +155,9 @@ impl Host {
+             return None;
+         }
+         let host = Rc::new(Self {
++            studio: Default::default(),
++            pilot: Cell::new(!hidden),
++            pilot_calls: Cell::new(0),
+             #[cfg(test)]
+             folders: Default::default(),
+             spaces: Default::default(),
+@@ -238,6 +247,13 @@ impl Host {
+             unsafe { GetDpiForSystem() }
+         };
+         let (title, width, height) = match role {
++            Desk if self.studio.on.get() => (
++                w!("Optima Desktop   ·   Учебный стол   /   Правки до выхода"),
++                1280,
++                800,
++            ),
++            Book if self.studio.on.get() => (w!("Требования   ·   Optima"), 490, 500),
++            Receipt if self.studio.on.get() => (w!("Квитанция   ·   Optima"), 394, 280),
+             Receipt => (w!("Квитанция — пример · Optima Desktop"), 430, 320),
+             Book => (w!("Требования — демо-книга · Optima Desktop"), 570, 555),
+             Desk => (w!("Стол Optima"), 900, 560),
+@@ -253,6 +269,20 @@ impl Host {
+             (work.left + px(24, dpi)).min(work.right - cx)
+         };
+         let y = (work.top + px(if role == Book { 56 } else { 32 }, dpi)).min(work.bottom - cy);
++        let (x, y) = if self.studio.on.get() && role != Desk {
++            let bounds = frame(self.root(Desk))?;
++            let left = if role == Book {
++                bounds.right - cx - px(46, dpi)
++            } else {
++                bounds.left + px(328, dpi)
++            };
++            (
++                left.clamp(work.left, work.right - cx),
++                (bounds.top + px(108, dpi)).clamp(work.top, work.bottom - cy),
++            )
++        } else {
++            (x, y)
++        };
+         // Created hidden, without pointers into the host. Early messages take
+         // DefWindowProc until the handle can safely be entered in the registry.
+         let h = unsafe {
+@@ -293,6 +323,7 @@ impl Host {
+         self.windows[role as usize].replace(Some(w.clone()));
+         let built = match &w.doc {
+             Some(d) => d.build(self, h, dpi),
++            None if self.studio.on.get() => self.studio.build(h),
+             None => self.desk.build(self, h, dpi),
+         };
+         if !self.live(&w) {
+@@ -311,6 +342,10 @@ impl Host {
+         self.live(&w).then_some(w)
+     }
+     pub fn start(&self) -> bool {
++        if self.pilot.get() {
++            self.studio.on.set(true);
++            return self.activate(Desk);
++        }
+         if self.create(Receipt, Receipt).is_none() || self.create(Book, Receipt).is_none() {
+             self.shutdown();
+             return false;
+@@ -440,7 +475,11 @@ impl Host {
+             .entry(Desk)
+             .is_some_and(|w| w.ready.get() && self.live(&w))
+         {
+-            self.desk.sync_windows(self);
++            if self.studio.on.get() {
++                self.studio.layout(self);
++            } else {
++                self.desk.sync_windows(self);
++            }
+         }
+     }
+     pub fn activate(&self, role: Role) -> bool {
+@@ -487,7 +526,8 @@ impl Host {
+         let launching = existing.is_none();
+         let target = if launching && !(self.hidden && self.deny_activation.get()) {
+             // Rotate the hidden task HWND before publishing a new instance.
+-            if self.entry(Desk).is_some() && !self.desk.prepare_task(role) {
++            if !self.studio.on.get() && self.entry(Desk).is_some() && !self.desk.prepare_task(role)
++            {
+                 None
+             } else {
+                 self.create(role, from)
+@@ -541,6 +581,37 @@ impl Host {
+ 
+     // Cancellation is a handled choice, not a placement failure.
+     pub fn close(&self, w: &Entry) -> bool {
++        if self.studio.on.get() && w.role == Desk {
++            if !self.live(w)
++                || self.opening.get()
++                || self.changing.get()
++                || self.closing.replace(true)
++            {
++                return false;
++            }
++            if self.studio.dirty(self)
++                && !(if self.hidden {
++                    self.confirm.get()
++                } else {
++                    // SAFETY: modal confirmation belongs to the live diagnostic desk.
++                    unsafe {
++                        MessageBoxW(
++                            Some(w.h),
++                            w!(
++                                "Несохранённые правки в «Требованиях» исчезнут. Выйти из учебного стола?"
++                            ),
++                            w!("Выход из Optima"),
++                            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
++                        ) == IDYES
++                    }
++                })
++            {
++                self.closing.set(false);
++                return true;
++            }
++            self.shutdown();
++            return true;
++        }
+         if !self.here(w) {
+             return false;
+         }
+@@ -609,7 +680,11 @@ impl Host {
+             d.cleanup();
+             self.refresh_windows();
+         } else {
+-            self.desk.cleanup();
++            if self.studio.on.get() {
++                self.studio.cleanup();
++            } else {
++                self.desk.cleanup();
++            }
+         }
+         if self.windows.iter().all(|slot| slot.borrow().is_none())
+             && !self.quit.replace(true)
+@@ -694,9 +769,18 @@ impl Host {
+         if !valid() {
+             return Outcome::Cancelled;
+         }
+-        #[cfg(not(test))]
+-        if !self.hidden {
+-            return explorer::open(self.root(Desk), place, valid);
++        if self.pilot.get() {
++            return explorer::probe(
++                self.root(Desk),
++                place,
++                valid,
++                windows::core::HRESULT::default,
++                |_| {
++                    let count = self.pilot_calls.get().saturating_add(1);
++                    self.pilot_calls.set(count);
++                    Outcome::Recorded(count)
++                },
++            );
+         }
+         // A hidden process must never even resolve a real folder.
+         #[cfg(test)]
+@@ -902,6 +986,7 @@ impl Host {
+             self.held.set(held & !bit);
+         }
+         let used = match &w.doc {
++            None if self.studio.on.get() => self.studio.key(self, msg),
+             Some(d) => d.key(self, msg),
+             None => self.desk.key(self, msg),
+         };
+@@ -974,6 +1059,7 @@ impl Host {
+                     || (!self.here(e) && (wp.0 >> 16) & 0xffff == 0) => {}
+             _ => {
+                 return match &e.doc {
++                    None if self.studio.on.get() => self.studio.message(self, msg, wp, lp),
+                     Some(d) => d.message(self, msg, wp, lp),
+                     None => self.desk.message(self, msg, wp, lp),
+                 };
+diff --git a/rust/src/win/mod.rs b/rust/src/win/mod.rs
+index ea9c409..1c4fb7f 100644
+--- a/rust/src/win/mod.rs
++++ b/rust/src/win/mod.rs
+@@ -26,6 +26,9 @@ mod host;
+ mod layout;
+ mod paint;
+ mod pair;
++mod receipts;
++mod studio;
++mod vista;
+ pub use host::run;
+ use host::{Host, desk_event};
+ use windows::{
+diff --git b/rust/src/win/move_new_tests.rs b/rust/src/win/move_new_tests.rs
+new file mode 100644
+index 0000000..c5f417f
+--- /dev/null
++++ b/rust/src/win/move_new_tests.rs
+@@ -0,0 +1,125 @@
++use super::*;
++use windows::Win32::UI::Controls::{
++    EM_CANUNDO, EM_GETMODIFY, EM_GETSEL, EM_REPLACESEL, EM_SETSEL, EM_UNDO,
++};
++
++#[test]
++fn move_new_keeps_source_active_and_preserves_open_editor() {
++    with_desk(|a, h| {
++        let writes = watch_writes(a, false);
++        let book = a.entry(Book).unwrap();
++        let receipt = a.entry(Receipt).unwrap();
++        let edit = child(hidden_root(a, Book), 105);
++        assert!(alive(edit));
++        let original = get_text(edit);
++        send(edit, EM_SETSEL, 0, 0);
++        send(edit, EM_REPLACESEL, 1, w!("Правка ").as_ptr() as isize);
++        send(edit, EM_SETSEL, 1, 4);
++        let selection = send(edit, EM_GETSEL, 0, 0);
++        let revision = a.space_revision();
++        let activations = a.activations.get();
++        assert!(a.here(&book) && a.here(&receipt) && a.can_add_space());
++
++        assert!(a.move_to_new_space(&book));
++        assert_eq!(a.space_revision(), revision + 1);
++        assert_eq!(a.space_number(), 1);
++        assert_eq!(a.active(), Some(Desk));
++        assert_eq!(a.activations.get(), activations);
++        assert_eq!(a.document_space(Book), 2);
++        assert!(a.here(&receipt) && !a.here(&book));
++        assert!(shown(child(h, 220)) && !shown(child(h, 221)));
++        assert_eq!(hidden_root(a, Book), book.h);
++        assert_eq!(hidden_root(a, Receipt), receipt.h);
++        assert!(a.can_add_space());
++        assert!(
++            !a.move_to_new_space(&book),
++            "replayed move reached a remote task"
++        );
++        assert_eq!(a.space_revision(), revision + 1);
++
++        choose_space(a, h, 1);
++        assert_eq!(a.space_number(), 2);
++        assert!(a.here(&book) && !a.here(&receipt));
++        assert!(shown(child(h, 221)) && !shown(child(h, 220)));
++        assert!(a.live(&book) && child(book.h, 105) == edit);
++        assert_eq!(get_text(edit), format!("Правка {original}"));
++        assert_eq!(send(edit, EM_GETSEL, 0, 0), selection);
++        assert_ne!(send(edit, EM_GETMODIFY, 0, 0), 0);
++        assert_ne!(send(edit, EM_CANUNDO, 0, 0), 0);
++        assert_ne!(send(edit, EM_UNDO, 0, 0), 0);
++        assert_eq!(get_text(edit), original);
++        assert_eq!(writes.get(), 0);
++    });
++}
++
++#[test]
++fn move_new_pair_restore_refusal_does_not_create_desk() {
++    with_desk(|a, h| {
++        let r = hidden_root(a, Receipt);
++        click(h, 201);
++        click(r, 100);
++        assert!(a.paired());
++        assert_eq!(desk_from(a, Receipt), h);
++        let book = a.entry(Book).unwrap();
++        let revision = a.space_revision();
++        let moved = Cell::new(true);
++        parity::refuse(r, 10, || moved.set(a.move_to_new_space(&book)));
++        assert!(!moved.get());
++        assert_eq!(a.space_number(), 1);
++        assert_eq!(a.space_revision(), revision);
++        assert_eq!(a.active(), Some(Desk));
++        assert!(a.paired() && a.live(&book) && a.here(&book) && a.can_add_space());
++
++        assert!(a.move_to_new_space(&book));
++        assert!(!a.paired() && !a.here(&book));
++        assert_eq!(a.space_number(), 1);
++        assert_eq!(a.space_revision(), revision + 1);
++        // Retry must reuse the first slot, not skip a desk leaked by the refusal.
++        assert_eq!(a.document_space(Book), 2);
++    });
++}
++
++#[test]
++fn move_new_does_not_move_replacement_for_stale_entry() {
++    with_desk(|a, h| {
++        let old = a.entry(Book).unwrap();
++        send(old.h, WM_CLOSE, 0, 0);
++        assert!(a.entry(Book).is_none());
++        click(h, 202);
++        let book = a.entry(Book).unwrap();
++        assert_ne!(old.epoch, book.epoch);
++        assert_eq!(desk_from(a, Book), h);
++        let revision = a.space_revision();
++        assert!(a.can_add_space());
++
++        assert!(!a.move_to_new_space(&old));
++        assert!(a.live(&book) && a.here(&book));
++        choose_space(a, h, 1);
++        assert_eq!(a.space_number(), 1);
++        assert_eq!(a.space_revision(), revision);
++    });
++}
++
++#[test]
++fn move_new_at_limit_does_not_change_ownership_or_revision() {
++    with_desk(|a, h| {
++        for number in [2, 3, 4] {
++            assert!(a.can_add_space());
++            choose_space(a, h, 4);
++            assert_eq!(a.space_number(), number);
++        }
++        choose_space(a, h, 0);
++        assert_eq!(a.space_number(), 1);
++        let revision = a.space_revision();
++        let book = a.entry(Book).unwrap();
++        assert!(a.here(&book));
++
++        assert!(!a.can_add_space());
++        assert!(!a.move_to_new_space(&book));
++        assert_eq!(a.space_revision(), revision);
++        assert_eq!(a.space_number(), 1);
++        assert_eq!(a.active(), Some(Desk));
++        assert!(a.live(&book) && a.here(&book));
++        assert!(shown(child(h, 221)));
++    });
++}
+diff --git a/rust/src/win/notice_tests.rs b/rust/src/win/notice_tests.rs
+index 3c5513a..32dcbfc 100644
+--- a/rust/src/win/notice_tests.rs
++++ b/rust/src/win/notice_tests.rs
+@@ -1304,3 +1304,37 @@ fn astra_notice_enter_cannot_follow_removed_row() {
+         assert_eq!(writes.get(), 1);
+     });
+ }
++
++#[test]
++fn astra_downloads_escape_during_mouse_selection() {
++    with_desk(|a, h| {
++        assert!(a.hidden());
++        click(h, 225);
++        type_query(a, h, "загрузки ");
++        let list = available(h, 227);
++        assert_eq!(result_text(h, 0), "Загрузки · Проводник");
++        assert!(a.folders.requests.borrow().is_empty());
++        inject_args(
++            list,
++            LB_SETCURSEL,
++            list,
++            WM_KEYDOWN,
++            (VK_ESCAPE.0 as usize, 1),
++            || queue(a, list, WM_LBUTTONDOWN, 1, INSIDE),
++        );
++        assert!(a.folders.requests.borrow().is_empty());
++        // Deliver the matching release even if the same list was hidden.
++        assert!(alive(list));
++        queue(a, list, WM_LBUTTONUP, 0, INSIDE);
++        assert!(
++            a.folders.requests.borrow().is_empty(),
++            "old mouse release submitted Downloads after a nested Esc"
++        );
++        assert!(!shown(child(h, 226)) && !shown(child(h, 227)));
++        assert_eq!(own_focus(a), available(h, 225));
++        click(h, 225);
++        type_query(a, h, "загрузки ");
++        mouse(a, available(h, 227), WM_LBUTTONDOWN, WM_LBUTTONUP, 1);
++        assert_request(a, 1);
++    });
++}
+diff --git a/rust/src/win/pair.rs b/rust/src/win/pair.rs
+index 2a475b1..1f0b5f3 100644
+--- a/rust/src/win/pair.rs
++++ b/rust/src/win/pair.rs
+@@ -117,6 +117,10 @@ impl Host {
+             let (side, back) = (child(w.h, 100), child(w.h, 101));
+             let before = unsafe { GetFocus() };
+             unsafe {
++                if self.studio.on.get() {
++                    let _ = ShowWindow(back, if active { SW_SHOWNA } else { SW_HIDE });
++                    let _ = ShowWindow(side, if both && !active { SW_SHOWNA } else { SW_HIDE });
++                }
+                 let _ = EnableWindow(back, active);
+                 let _ = EnableWindow(side, !active && both);
+             }
+diff --git a/rust/src/win/raster.rs b/rust/src/win/raster.rs
+index bd67444..f7ceb66 100644
+--- a/rust/src/win/raster.rs
++++ b/rust/src/win/raster.rs
+@@ -91,7 +91,7 @@ fn render_child(root: HWND, c: HWND, dc: HDC) -> bool {
+         assert_eq!(GetParent(c).unwrap(), root);
+         let id = GetDlgCtrlID(c);
+         if GetWindowLongW(c, GWL_STYLE) & BS_TYPEMASK == BS_OWNERDRAW
+-            && matches!(id, 201..=204 | 218..=221)
++            && matches!(id, 100..=113 | 201..=204 | 218..=221 | 300..=330)
+         {
+             let mut draw = DRAWITEMSTRUCT {
+                 CtlType: ODT_BUTTON,
+@@ -114,6 +114,15 @@ fn render_child(root: HWND, c: HWND, dc: HDC) -> bool {
+             }
+             let param = LPARAM((&mut draw as *mut DRAWITEMSTRUCT) as isize);
+             SendMessageW(root, WM_DRAWITEM, Some(WPARAM(id as usize)), Some(param)).0 == 1
++        } else if id == 309 && child(root, 309) == c {
++            // Single-line diagnostic EDIT: ask the control itself, never draw a substitute string.
++            SendMessageW(
++                c,
++                WM_PRINTCLIENT,
++                Some(WPARAM(dc.0 as usize)),
++                Some(LPARAM((PRF_CLIENT | PRF_ERASEBKGND) as isize)),
++            );
++            true
+         } else if id == 226 && child(root, 226) == c {
+             // Diagnostic representation, not evidence of native EDIT painting.
+             // Hidden EDIT can leave WM_PRINT entirely blank. Only read the
+diff --git b/rust/src/win/receipts.rs b/rust/src/win/receipts.rs
+new file mode 100644
+index 0000000..c599f3a
+--- /dev/null
++++ b/rust/src/win/receipts.rs
+@@ -0,0 +1,88 @@
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(super) struct Bill {
++    pub id: u32,
++    pub name: &'static str,
++    pub month: &'static str,
++    pub amount: &'static str,
++    pub due: &'static str,
++}
++
++pub(super) const BILLS: [Bill; 2] = [
++    Bill {
++        id: 17,
++        name: "Маяк",
++        month: "Ноябрь",
++        amount: "730 ₽",
++        due: "22 января",
++    },
++    Bill {
++        id: 42,
++        name: "Иней",
++        month: "Декабрь",
++        amount: "1 260 ₽",
++        due: "15 января",
++    },
++];
++
++pub(super) fn lookup(bills: &[Bill], id: u32) -> Option<Bill> {
++    let mut found = bills.iter().copied().filter(|bill| bill.id == id);
++    let bill = found.next()?;
++    found.next().is_none().then_some(bill)
++}
++
++pub(super) fn matching(bills: &[Bill], q: &str) -> Vec<u32> {
++    let q = q.to_lowercase();
++    let words = q.split_whitespace();
++    let mut subject = words.clone();
++    let words = if subject.next() == Some("квитанция") && subject.next() == Some("за") {
++        subject
++    } else {
++        words
++    };
++    if words.clone().next().is_none() {
++        return Vec::new();
++    }
++
++    bills
++        .iter()
++        .filter_map(|bill| {
++            let name = bill.name.to_lowercase();
++            let month = bill.month.to_lowercase();
++            let matches = words
++                .clone()
++                .all(|word| name.contains(word) || month.contains(word));
++            (matches && lookup(bills, bill.id).is_some()).then_some(bill.id)
++        })
++        .collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn receipts_follow_ids_after_reorder_and_field_changes() {
++        let [first, second] = BILLS;
++        let mut bills = [second, first];
++        assert_eq!(lookup(&bills, 17), Some(first));
++        assert_eq!(matching(&bills, "квитанция за ноябрь"), vec![17]);
++
++        bills[0].month = first.month;
++        bills[1].month = second.month;
++        bills[0].amount = "500 ₽";
++        bills[0].due = "2 февраля";
++        assert_eq!(lookup(&bills, 42), Some(bills[0]));
++        assert_eq!(matching(&bills, "КВИТАНЦИЯ за ноябрь"), vec![42]);
++        assert_eq!(matching(&bills, "маяк декабрь"), vec![17]);
++        assert!(matching(&bills, "500 ₽").is_empty());
++        assert!(matching(&bills, "февраля").is_empty());
++    }
++
++    #[test]
++    fn receipts_reject_missing_and_duplicate_ids() {
++        assert_eq!(lookup(&BILLS, 999), None);
++        let bills = [BILLS[0], Bill { id: 17, ..BILLS[1] }];
++        assert_eq!(lookup(&bills, 17), None);
++        assert!(matching(&bills, "маяк").is_empty());
++    }
++}
+diff --git a/rust/src/win/return_tests.rs b/rust/src/win/return_tests.rs
+index 55feda3..46f8432 100644
+--- a/rust/src/win/return_tests.rs
++++ b/rust/src/win/return_tests.rs
+@@ -278,7 +278,9 @@ fn for_each_input(test: impl Fn(&Host, HWND, &Documents) -> (u8, usize)) {
+                 before,
+                 "interruption activated a document"
+             );
++            let recorded = a.pilot_calls.get();
+             return_to_book(a, h, &docs, input, space, requests);
++            assert_eq!(a.pilot_calls.get(), recorded);
+             assert_eq!(writes.get(), 0, "session actions attempted an OP03 write");
+         });
+     }
+@@ -366,6 +368,47 @@ fn o1_return_after_preparing_escape() {
+     });
+ }
+ 
++#[test]
++fn h_resume_from_island_after_escape_before_enter() {
++    with_desk(|a, h| {
++        assert!(a.hidden());
++        let writes = watch_writes(a, false);
++        let docs = Documents::prepare(a, h);
++        let before = a.activations.get();
++        let _ = select_downloads(a, h);
++        close_search(a, h);
++        assert_requests(a, 0);
++        docs.on_first(a, h, 2);
++        assert_eq!(a.activations.get(), before);
++
++        // A single click on the visible Book island. No second search or focus repair.
++        let button = available(h, 202);
++        let mut r = RECT::default();
++        unsafe { GetClientRect(button, &mut r) }.unwrap();
++        assert!(r.right > 1 && r.bottom > 1);
++        let point = (r.right / 2) as isize | (((r.bottom / 2) as isize) << 16);
++        queue(a, button, WM_LBUTTONDOWN, 1, point);
++        assert_eq!(a.activations.get(), before);
++        queue(a, button, WM_LBUTTONUP, 0, point);
++        assert_eq!(a.activations.get(), before + 1);
++        assert_eq!(a.active(), Some(Book));
++        assert_eq!(a.space_number(), 2);
++        assert_search_closed(h);
++        assert_eq!(own_focus(a), docs.edit);
++        docs.check(a, h, 2, false);
++
++        let focused_editor = own_focus(a);
++        queue(a, focused_editor, WM_CHAR, usize::from(b'!'), 1);
++        docs.check(a, h, 2, true);
++        assert_eq!(own_focus(a), docs.edit);
++        assert_eq!(a.active(), Some(Book));
++        assert_eq!(a.space_number(), 2);
++        assert_eq!(a.activations.get(), before + 1);
++        assert_requests(a, 0);
++        assert_eq!(writes.get(), 0);
++    });
++}
++
+ #[test]
+ fn o1_escape_hint_follows_only_a_live_remote_book() {
+     with_desk(|a, h| {
+@@ -513,3 +556,87 @@ fn o1_return_after_confirmed_desk_two_deletion() {
+         (1, 0)
+     });
+ }
++
++#[test]
++fn pilot_counter_only() {
++    for_each_input(|a, h, _| {
++        a.pilot.set(true);
++        select_downloads(a, h);
++        close_search(a, h);
++        assert_eq!(a.pilot_calls.get(), 0);
++        assert_requests(a, 0);
++        select_downloads(a, h);
++        press(a, VK_RETURN);
++        assert_eq!(a.pilot_calls.get(), 1);
++        assert_requests(a, 0);
++        caption(h, STATUS, "Загрузки: только на стенде · 1");
++        close_search(a, h);
++        assert_eq!(a.pilot_calls.get(), 1);
++        (2, 0)
++    });
++}
++
++#[test]
++fn astra_o1_escape_before_enter() {
++    for_each_input(|a, h, _| {
++        a.pilot.set(true);
++        select_downloads(a, h);
++        close_search(a, h);
++        assert_eq!(a.pilot_calls.get(), 0);
++        assert_requests(a, 0);
++        caption(
++            h,
++            STATUS,
++            "Книга открыта на столе 2. Найдите её через «Поиск».",
++        );
++        (2, 0)
++    });
++}
++
++#[test]
++fn astra_o1_replace_selection_after_cancel() {
++    use windows::Win32::UI::Controls::EM_UNDO;
++    with_desk(|a, h| {
++        assert!(a.hidden());
++        let writes = watch_writes(a, false);
++        click(h, 202);
++        let book = a.entry(Book).unwrap();
++        let receipt = a.entry(Receipt).unwrap();
++        let edit = available(book.h, BOOK_EDIT);
++        let original = get_text(edit);
++        assert_eq!(own_focus(a), edit);
++        send(edit, EM_SETSEL, 0, 0);
++        send(edit, EM_REPLACESEL, 1, w!("ABCD ").as_ptr() as isize);
++        send(edit, EM_SETSEL, 1, 3);
++        assert_eq!(send(edit, EM_GETSEL, 0, 0), 1 | (3 << 16));
++        assert_eq!(desk_from(a, Book), h);
++        choose_space(a, h, 4);
++        choose_space(a, h, 0);
++        a.menu_choice.set(Some(4));
++        mouse(a, available(h, 221), WM_RBUTTONDOWN, WM_RBUTTONUP, 2);
++        assert_eq!(a.space_number(), 1);
++        assert_eq!(a.document_space(Book), 2);
++        select_downloads(a, h);
++        close_search(a, h);
++        assert_requests(a, 0);
++        press(a, VK_F3);
++        type_query(a, h, "книга");
++        assert_eq!(result_text(h, 0), "Книга · стол 2");
++        press(a, VK_RETURN);
++        assert_eq!(a.space_number(), 2);
++        assert_eq!(a.active(), Some(Book));
++        assert!(a.live(&book) && a.here(&book));
++        assert!(a.live(&receipt) && !a.here(&receipt));
++        assert_eq!(own_focus(a), edit);
++        assert_eq!(get_text(edit), format!("ABCD {original}"));
++        assert_ne!(send(edit, EM_GETMODIFY, 0, 0), 0);
++        assert_eq!(send(edit, EM_GETSEL, 0, 0), 1 | (3 << 16));
++        let focused_edit = own_focus(a);
++        queue(a, focused_edit, WM_CHAR, '!' as usize, 1);
++        assert_eq!(get_text(edit), format!("A!D {original}"));
++        assert_ne!(send(edit, EM_UNDO, 0, 0), 0);
++        assert_eq!(get_text(edit), format!("ABCD {original}"));
++        assert_requests(a, 0);
++        assert_eq!(writes.get(), 0);
++    });
++}
+diff --git a/rust/src/win/search.rs b/rust/src/win/search.rs
+index bde747c..b8ee1e4 100644
+--- a/rust/src/win/search.rs
++++ b/rust/src/win/search.rs
+@@ -38,12 +38,21 @@ impl EscapeHint {
+     }
+ }
+ 
++#[derive(Clone, Copy, Default, PartialEq, Eq)]
++enum Selection {
++    #[default]
++    Idle,
++    Selecting,
++    Cancelled,
++}
++
+ #[derive(Default)]
+ pub(super) struct Search {
+     pub(super) open: Cell<bool>,
+     pub(super) busy: Cell<bool>,
+     pub(super) reading_selection: Cell<bool>,
+     folder_pending: Cell<bool>,
++    selection: Cell<Selection>,
+     pub(super) menu_press: Cell<Option<u64>>,
+     revision: Cell<u64>,
+     rows: RefCell<Vec<Target>>,
+@@ -71,6 +80,7 @@ impl Search {
+         self.busy.set(false);
+         self.reading_selection.set(false);
+         self.folder_pending.set(false);
++        self.selection.set(Selection::Idle);
+         self.dirty.set(false);
+         self.posted.set(false);
+         self.clear_escape_hint();
+@@ -435,9 +445,19 @@ impl Desk {
+     fn select_result(&self, host: &Host, list: HWND, index: usize) -> bool {
+         let token = self.token();
+         self.search.busy.set(true);
++        self.search.selection.set(Selection::Selecting);
+         let selected = send(list, LB_SETCURSEL, index, 0).0;
++        if !self.ready_for(token) {
++            return false;
++        }
++        // Do not reset a list while its synchronous selection is still on the stack.
++        let cancelled = self.search.selection.replace(Selection::Idle) == Selection::Cancelled;
++        if cancelled && self.search.open.get() {
++            self.close_search(true);
++            self.show_escape_hint(host, token);
++        }
+         self.finish_search_action(host, token);
+-        self.ready_for(token) && selected == index as isize
++        !cancelled && self.ready_for(token) && selected == index as isize
+     }
+ 
+     fn open_hit(&self, host: &Host, index: usize) {
+@@ -559,6 +579,13 @@ impl Desk {
+         }
+         // Shell preparation may pump messages. Allow cancellation, not a second action.
+         if self.search.busy.get() && !(k == VK_ESCAPE.0 && self.search.folder_pending.get()) {
++            if k == VK_ESCAPE.0
++                && !repeated(msg.lParam)
++                && self.search.selection.get() == Selection::Selecting
++            {
++                self.search.cancel_click();
++                self.search.selection.set(Selection::Cancelled);
++            }
+             return Some(true);
+         }
+         if k == VK_ESCAPE.0 {
+diff --git a/rust/src/win/spaces.rs b/rust/src/win/spaces.rs
+index 7c26376..2d6ad8d 100644
+--- a/rust/src/win/spaces.rs
++++ b/rust/src/win/spaces.rs
+@@ -23,7 +23,13 @@ impl Default for Spaces {
+ }
+ impl Spaces {
+     fn contains(self, slot: u8) -> bool {
+-        slot < 4 && self.used & (1 << slot) != 0
++        slot < NAMES.len() as u8 && self.used & (1 << slot) != 0
++    }
++    fn destination(self, slot: u8) -> bool {
++        self.contains(slot) && self.current != slot
++    }
++    fn free_slot(self) -> Option<u8> {
++        (1..NAMES.len() as u8).find(|&slot| !self.contains(slot))
+     }
+     fn here(self, role: Role) -> bool {
+         role == Desk || self.owner[role as usize] == self.current
+@@ -39,8 +45,10 @@ impl Host {
+         a == b
+     }
+     pub(super) fn destination(&self, slot: u8) -> bool {
+-        let s = self.spaces.get();
+-        s.contains(slot) && s.current != slot
++        self.spaces.get().destination(slot)
++    }
++    pub(in super::super) fn can_add_space(&self) -> bool {
++        self.spaces.get().free_slot().is_some()
+     }
+     fn document_ids(&self) -> [Option<u64>; 2] {
+         DOCUMENTS.map(|r| self.entry(r).map(|w| w.epoch))
+@@ -121,13 +129,31 @@ impl Host {
+         }
+     }
+ 
+-    // Keep ownership unchanged until both windows have reached the requested state.
+-    fn publish_space(&self, next: Spaces, desk: &Entry, ids: [Option<u64>; 2]) -> bool {
+-        if !self.display(next) || !self.live(desk) || self.document_ids() != ids {
++    fn space_change_is_current(&self, old: Spaces, desk: &Entry, ids: [Option<u64>; 2]) -> bool {
++        self.spaces.get() == old
++            && self.live(desk)
++            && self.active() == Some(Desk)
++            && self.document_ids() == ids
++            && !self.opening.get()
++            && !self.closing.get()
++    }
++
++    // Keep slots and ownership unchanged until both windows reach the requested state.
++    fn publish_space(
++        &self,
++        old: Spaces,
++        next: Spaces,
++        desk: &Entry,
++        ids: [Option<u64>; 2],
++    ) -> bool {
++        if !self.space_change_is_current(old, desk, ids) {
++            return false;
++        }
++        if !self.display(next) || !self.space_change_is_current(old, desk, ids) {
+             self.restore_visibility();
+             return false;
+         }
+-        let moved = next.owner != self.spaces.get().owner;
++        let moved = next.owner != old.owner;
+         self.commit_space(next);
+         if moved {
+             self.refresh_pair(None);
+@@ -137,28 +163,39 @@ impl Host {
+     }
+ 
+     pub(in super::super) fn move_window(&self, w: &Entry, slot: u8) -> bool {
++        self.move_document(w, Some(slot))
++    }
++
++    pub(in super::super) fn move_to_new_space(&self, w: &Entry) -> bool {
++        self.move_document(w, None)
++    }
++
++    fn move_document(&self, w: &Entry, slot: Option<u8>) -> bool {
+         let Some(desk) = self.entry(Desk) else {
+             return false;
+         };
+-        if w.role == Desk
+-            || !self.live(w)
+-            || !self.here(w)
+-            || !self.destination(slot)
+-            || self.active() != Some(Desk)
+-            || self.opening.get()
+-            || self.closing.get()
+-            || self.changing.replace(true)
+-        {
++        let old = self.spaces.get();
++        if w.role == Desk || !old.here(w.role) || !self.live(w) {
+             return false;
+         }
++        let target = match slot {
++            Some(slot) => old.destination(slot).then_some(slot),
++            None => old.free_slot(),
++        };
++        let Some(slot) = target else { return false };
+         let ids = self.document_ids();
+-        let mut next = self.spaces.get();
++        if !self.space_change_is_current(old, &desk, ids) || self.changing.replace(true) {
++            return false;
++        }
++        let mut next = old;
++        next.used |= 1 << slot;
+         next.owner[w.role as usize] = slot;
+         let paired = self.paired();
+         let ok = self.recover_frame()
++            && self.space_change_is_current(old, &desk, ids)
+             && (!paired || self.restore_pair(None))
+             && self.live(w)
+-            && self.publish_space(next, &desk, ids);
++            && self.publish_space(old, next, &desk, ids);
+         if !ok && paired {
+             self.refresh_pair(
+                 self.paired()
+@@ -176,20 +213,15 @@ impl Host {
+         let old = self.spaces.get();
+         let ids = self.document_ids();
+         let valid = || {
+-            self.live(&desk)
+-                && self.active() == Some(Desk)
+-                && self.document_ids() == ids
+-                && self.spaces.get() == old
++            self.space_change_is_current(old, &desk, ids)
+                 && child(desk.h, 224) == button
+                 && shown(button)
+-                && !self.opening.get()
+-                && !self.closing.get()
+                 && !self.changing.get()
+         };
+         if !valid() {
+             return false;
+         }
+-        let free = (1..4).find(|&slot| !old.contains(slot));
++        let free = old.free_slot();
+         let mut items = [""; 6];
+         for (i, label) in NAMES.iter().enumerate() {
+             if old.contains(i as u8) {
+@@ -258,7 +290,7 @@ impl Host {
+             _ => return true,
+         }
+         self.changing.set(true);
+-        let ok = self.recover_frame() && self.publish_space(next, &desk, ids);
++        let ok = self.recover_frame() && self.publish_space(old, next, &desk, ids);
+         self.changing.set(false);
+         ok
+     }
+diff --git b/rust/src/win/studio.rs b/rust/src/win/studio.rs
+new file mode 100644
+index 0000000..bd3e45a
+--- /dev/null
++++ b/rust/src/win/studio.rs
+@@ -0,0 +1,523 @@
++//! Optima H: in-memory, synthetic workspace. The Host still owns every window,
++//! document epoch, permission, editor, focus transition and desktop transaction.
++use super::*;
++use Role::{Book, Desk, Receipt};
++use receipts::{BILLS, lookup, matching};
++use std::cell::Cell;
++use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_GETMODIFY};
++#[path = "studio_paint.rs"]
++mod ink;
++pub(super) use ink::button;
++const FILES: i32 = 301;
++const NOTES: i32 = 302;
++const SEARCH: i32 = 303;
++const SPACES: i32 = 224;
++const PAYMENT: i32 = 305;
++const DRAFT: i32 = 306;
++const MORE: i32 = 307;
++const DISMISS: i32 = 308;
++const QUERY: i32 = 309;
++const FIRST: i32 = 310;
++const SECOND: i32 = 311;
++const OPEN: i32 = 312;
++const MOVE: i32 = 313;
++const BACK: i32 = 314;
++const RESULT: i32 = 315;
++const MENU: i32 = 316;
++const IDS: [i32; 16] = [
++    FILES, NOTES, SPACES, SEARCH, PAYMENT, DRAFT, MORE, FIRST, SECOND, OPEN, DISMISS, QUERY,
++    RESULT, MOVE, BACK, MENU,
++];
++#[derive(Default, Copy, Clone, PartialEq, Eq)]
++enum View {
++    #[default]
++    Desk,
++    Files,
++    Search,
++    Move,
++}
++#[derive(Default, Clone, Copy, PartialEq, Eq)]
++struct Stamp {
++    epoch: Option<u64>,
++    revision: u64,
++}
++impl Stamp {
++    fn of(a: &Host) -> Self {
++        Self {
++            epoch: a.entry(Book).map(|w| w.epoch),
++            revision: a.space_revision(),
++        }
++    }
++}
++#[derive(Default)]
++pub(super) struct Studio {
++    pub on: Cell<bool>,
++    view: Cell<View>,
++    selected: Cell<Option<u32>>,
++    bill: Cell<Option<u32>>,
++    menu: Cell<Stamp>,
++    press: Cell<Option<(HWND, Stamp)>>,
++    query_font: Cell<HFONT>,
++    dpi: Cell<u32>,
++    busy: Cell<bool>,
++    hint: Cell<&'static str>,
++}
++fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
++    RECT {
++        left: x,
++        top: y,
++        right: x + w,
++        bottom: y + h,
++    }
++}
++fn refresh(h: HWND) {
++    if alive(h) {
++        unsafe {
++            let _ = InvalidateRect(Some(h), None, false);
++        }
++    }
++}
++fn bounds(h: HWND, d: u32) -> (i32, i32) {
++    let mut r = RECT::default();
++    if unsafe { GetClientRect(h, &mut r) }.is_err() {
++        return (0, 0);
++    }
++    (r.right * 96 / d as i32, r.bottom * 96 / d as i32)
++}
++fn caption(h: HWND, s: &str) {
++    if get_text(h) != s {
++        set_text(h, s);
++        refresh(h);
++    }
++}
++fn file_box(w: i32, h: i32) -> RECT {
++    let width = (w - 32).clamp(320, 784);
++    let area = h - tray(w);
++    let height = (area - 22).clamp(196, 316);
++    rect((w - width) / 2, (area - height) / 2, width, height)
++}
++fn show_island(v: View, w: i32, t: i32) -> bool {
++    match v {
++        View::Files => file_box(w, t).top >= 172 || file_box(w, t).left > 330,
++        View::Search => t - tray(w) > 324,
++        View::Move => t - tray(w) > 302 || w >= 810,
++        View::Desk => true,
++    }
++}
++fn tray(w: i32) -> i32 {
++    if w < 710 { 94 } else { 52 }
++}
++impl Studio {
++    pub fn build(&self, h: HWND) -> bool {
++        for id in IDS {
++            let c = if id == QUERY {
++                make_child(h, id, "EDIT", "", WS_TABSTOP.0 | ES_AUTOHSCROLL as u32, 0)
++            } else {
++                make_child(
++                    h,
++                    id,
++                    "BUTTON",
++                    "",
++                    WS_TABSTOP.0 | (BS_OWNERDRAW | BS_NOTIFY) as u32,
++                    0,
++                )
++            };
++            if !alive(c) {
++                return false;
++            }
++            unsafe {
++                let _ = ShowWindow(c, SW_HIDE);
++            }
++        }
++        true
++    }
++    pub fn cleanup(&self) {
++        let f = self.query_font.take();
++        if !f.0.is_null() {
++            unsafe {
++                let _ = DeleteObject(f.into());
++            }
++        }
++    }
++    pub fn dirty(&self, a: &Host) -> bool {
++        a.entry(Book).is_some_and(|b| unsafe {
++            SendMessageW(child(b.h, 105), EM_GETMODIFY, None, None).0 != 0
++        })
++    }
++    fn result(&self, h: HWND) -> (i32, String) {
++        let q = get_text(child(h, QUERY)).trim().to_lowercase();
++        if q.is_empty() || "загрузки".contains(&q) {
++            (FILES, "Загрузки  ·  Учебная папка".into())
++        } else if "требования книга".contains(&q) {
++            (NOTES, "Требования  ·  Документ".into())
++        } else {
++            let ids = matching(&BILLS, &q);
++            if ids.len() == 1
++                && let Some(i) = BILLS.iter().position(|b| b.id == ids[0])
++            {
++                (
++                    FIRST + i as i32,
++                    format!("{}  ·  {}", BILLS[i].name, BILLS[i].month),
++                )
++            } else if ids.len() > 1 {
++                (FILES, "Квитанции  ·  Загрузки".into())
++            } else {
++                (0, "Нет совпадений".into())
++            }
++        }
++    }
++    pub fn layout(&self, a: &Host) {
++        let Some(e) = a.entry(Desk) else { return };
++        let h = e.h;
++        let d = e.dpi.get().max(1);
++        let (w, t) = bounds(h, d);
++        if w < 1 || t < 1 || self.busy.replace(true) {
++            return;
++        }
++        if self.dpi.replace(d) != d {
++            let f = font(16, 400, d);
++            apply_font(child(h, QUERY), f);
++            self.cleanup();
++            self.query_font.set(f);
++        }
++        let p = |v| px(v, d);
++        let v = self.view.get();
++        let y = t - 45;
++        let compact = w < 710;
++        let put = |id, x, y, width, height, s: &str| {
++            let c = child(h, id);
++            if id != QUERY {
++                caption(c, s);
++            }
++            position(c, rect(p(x), p(y), p(width), p(height)));
++            if !shown(c) {
++                unsafe {
++                    let _ = ShowWindow(c, SW_SHOWNA);
++                }
++            }
++            refresh(c);
++        };
++        let local = |role| a.entry(role).is_some_and(|b| a.here(&b));
++        let book = if a.entry(Book).is_some() {
++            format!(
++                "Требования\nСтол {} · {}",
++                a.document_space(Book),
++                if self.dirty(a) {
++                    "есть правки"
++                } else {
++                    "открыто"
++                }
++            )
++        } else {
++            "Требования".into()
++        };
++        let x = if w > 810 { 90 } else { 16 };
++        for id in IDS {
++            let show = match id {
++                FIRST | SECOND | OPEN | DISMISS => v == View::Files,
++                QUERY | RESULT => v == View::Search,
++                MOVE => v == View::Move && a.can_add_space(),
++                BACK => v == View::Move,
++                FILES | NOTES => show_island(v, w, t),
++                MENU => w > 810 && show_island(v, w, t),
++                PAYMENT => local(Receipt),
++                DRAFT | MORE => local(Book),
++                _ => true,
++            };
++            let c = child(h, id);
++            if !show && shown(c) {
++                unsafe {
++                    let _ = ShowWindow(c, SW_HIDE);
++                }
++            }
++        }
++        if show_island(v, w, t) {
++            put(FILES, x + 8, 55, 216, 40, "Загрузки");
++            put(NOTES, x + 8, 99, 216, 55, &book);
++            if w > 810 {
++                put(MENU, 12, 56, 42, 42, "Файлы");
++            }
++        }
++        put(SEARCH, 14, y, 126, 37, "Поиск");
++        put(
++            SPACES,
++            148,
++            y,
++            128,
++            37,
++            &format!("Стол {}  ˅", a.space_number()),
++        );
++        let offset = if compact { 12 } else { 280 };
++        let line = if compact { y - 42 } else { y };
++        if local(Receipt) {
++            put(PAYMENT, offset, line, 137, 37, "Квитанция");
++        }
++        let bx = offset + if local(Receipt) { 144 } else { 0 };
++        if local(Book) {
++            put(DRAFT, bx, line, 144, 37, "Требования");
++            put(MORE, bx + 144, line, 36, 37, "Меню требований");
++        }
++        match v {
++            View::Desk => {}
++            View::Files => {
++                let b = file_box(w, t);
++                let x = b.left;
++                let y = b.top;
++                let n = b.right - x;
++                put(DISMISS, b.right - 46, y + 4, 40, 30, "Закрыть");
++                for (i, bill) in BILLS.iter().enumerate() {
++                    put(
++                        FIRST + i as i32,
++                        x + 14,
++                        y + 78 + i as i32 * if b.bottom - y >= 238 { 46 } else { 38 },
++                        n - 28,
++                        if b.bottom - y >= 238 { 46 } else { 38 },
++                        &format!("{}  ·  Квитанция  ·  {}", bill.name, bill.month),
++                    );
++                }
++                put(OPEN, b.right - 130, b.bottom - 38, 116, 32, "Открыть");
++            }
++            View::Move => {
++                let x = (bx + 180 - 272).max(10);
++                if a.can_add_space() {
++                    put(MOVE, x, line - 90, 272, 40, "Перенести на новый стол");
++                }
++                put(BACK, x, line - 50, 272, 38, "Отмена");
++            }
++            View::Search => {
++                let n = (w - 48).min(410);
++                let y = t - tray(w);
++                put(QUERY, 28, y - 107, n - 8, 28, "");
++                put(RESULT, 22, y - 67, n, 42, &self.result(h).1);
++            }
++        }
++        self.busy.set(false);
++        refresh(h);
++    }
++    fn switch(&self, a: &Host, view: View, id: i32) {
++        if let Some((c, _)) = self.press.take()
++            && alive(c)
++        {
++            // Cancel native capture as well as our generation stamp before changing pages.
++            unsafe {
++                SendMessageW(c, WM_CANCELMODE, None, None);
++            }
++        }
++        self.hint.set("");
++        self.view.set(view);
++        let h = a.root(Desk);
++        if view == View::Search {
++            set_text(child(h, QUERY), "");
++        }
++        if view == View::Move {
++            self.menu.set(Stamp::of(a));
++        }
++        if view == View::Files {
++            self.selected.set(None);
++        }
++        self.layout(a);
++        focus(child(h, id));
++    }
++    fn open_bill(&self, a: &Host, id: u32) {
++        let Some(b) = lookup(&BILLS, id) else { return };
++        if a.entry(Receipt).is_some()
++            && self.bill.get() != Some(id)
++            && a.document_space(Receipt) != a.space_number()
++        {
++            self.hint.set("Другая квитанция открыта на другом столе");
++            refresh(a.root(Desk));
++            return;
++        }
++        if a.activate(Receipt) {
++            let h = a.root(Receipt);
++            self.bill.set(Some(id));
++            caption(h, &format!("Квитанция  ·  {}  /  {}", b.month, b.name));
++            caption(child(h, 103), &format!("К оплате: {}", b.amount));
++            caption(child(h, 104), &format!("До {}", b.due));
++            caption(
++                child(h, 109),
++                &format!("{}   /   {}   ·   Учебная квитанция", b.month, b.name),
++            );
++            self.view.set(View::Desk);
++            self.layout(a);
++        }
++    }
++    fn act(&self, a: &Host, id: i32) {
++        let h = a.root(Desk);
++        if !shown(child(h, id))
++            || a.active() != Some(Desk)
++            || a.closing.get()
++            || a.opening.get()
++            || a.changing.get()
++        {
++            return;
++        }
++        match id {
++            FILES | MENU => self.switch(a, View::Files, FIRST),
++            DISMISS => self.switch(a, View::Desk, FILES),
++            FIRST | SECOND => {
++                self.selected.set(Some(BILLS[(id - FIRST) as usize].id));
++                self.layout(a);
++                focus(child(h, id));
++            }
++            OPEN => {
++                if let Some(id) = self.selected.get() {
++                    self.open_bill(a, id);
++                } else {
++                    self.hint.set("Выберите квитанцию");
++                    refresh(h);
++                }
++            }
++            SEARCH => self.switch(a, View::Search, QUERY),
++            RESULT => {
++                let (hit, _) = self.result(h);
++                match hit {
++                    FIRST | SECOND => self.open_bill(a, BILLS[(hit - FIRST) as usize].id),
++                    FILES => self.switch(a, View::Files, FIRST),
++                    NOTES => self.resume(a, false),
++                    _ => {}
++                }
++            }
++            SPACES => {
++                self.switch(a, View::Desk, SPACES);
++                a.choose_space(child(h, SPACES));
++                self.layout(a);
++            }
++            NOTES | DRAFT => self.resume(a, id == DRAFT),
++            PAYMENT => {
++                if let Some(b) = a.entry(Receipt) {
++                    a.switch_existing(Receipt, b.epoch);
++                }
++            }
++            MORE => self.switch(a, View::Move, if a.can_add_space() { MOVE } else { BACK }),
++            BACK => self.switch(a, View::Desk, MORE),
++            MOVE => {
++                let target = self.menu.get();
++                let ok = target == Stamp::of(a)
++                    && a.entry(Book).is_some_and(|b| a.move_to_new_space(&b));
++                self.switch(a, View::Desk, SEARCH);
++                if !ok {
++                    self.hint.set("Окно изменилось. Повторите выбор.");
++                    refresh(h);
++                }
++            }
++            _ => {}
++        }
++    }
++    fn resume(&self, a: &Host, existing_only: bool) {
++        let epoch = a.entry(Book).map(|b| b.epoch);
++        if (!existing_only || epoch.is_some()) && a.activate_search(Book, epoch) {
++            self.view.set(View::Desk);
++            self.layout(a);
++        }
++    }
++    pub fn key(&self, a: &Host, m: &MSG) -> bool {
++        let h = a.root(Desk);
++        let id = unsafe { GetDlgCtrlID(m.hwnd) };
++        if m.message == WM_LBUTTONDOWN && IDS.contains(&id) && id != QUERY {
++            self.press.set(Some((m.hwnd, Stamp::of(a))));
++        }
++        if m.message == WM_LBUTTONDBLCLK
++            && matches!(id, FIRST | SECOND)
++            && shown(m.hwnd)
++            && self.view.get() == View::Files
++        {
++            let bill = BILLS[(id - FIRST) as usize];
++            if self.selected.get() == Some(bill.id) {
++                self.open_bill(a, bill.id);
++            }
++            return true;
++        }
++        if m.message != WM_KEYDOWN {
++            return false;
++        }
++        let k = m.wParam.0 as u16;
++        if k == VK_F3.0 {
++            self.act(a, SEARCH);
++            return true;
++        }
++        if k == VK_ESCAPE.0 {
++            match self.view.get() {
++                View::Desk => return false,
++                View::Search => self.switch(a, View::Desk, SEARCH),
++                View::Move => self.switch(a, View::Desk, MORE),
++                View::Files => self.switch(a, View::Desk, FILES),
++            }
++            return true;
++        }
++        if k == VK_F10.0 && a.shift() && matches!(id, DRAFT | MORE | NOTES) {
++            self.act(a, MORE);
++            return true;
++        }
++        if k == VK_TAB.0 {
++            let next = unsafe { GetNextDlgTabItem(h, Some(m.hwnd), a.shift()) };
++            if let Ok(c) = next {
++                focus(c);
++            }
++            return true;
++        }
++        if self.view.get() == View::Files && matches!(k, 38 | 40) {
++            self.act(a, if k == 38 { FIRST } else { SECOND });
++            return true;
++        }
++        if k == VK_RETURN.0 {
++            if m.lParam.0 & (1 << 30) == 0 && unsafe { GetFocus() } == m.hwnd {
++                if matches!(id, FIRST | SECOND) {
++                    self.open_bill(a, BILLS[(id - FIRST) as usize].id);
++                } else {
++                    self.act(a, if id == QUERY { RESULT } else { id });
++                }
++            }
++            return true;
++        }
++        false
++    }
++    pub fn message(&self, a: &Host, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
++        let h = a.root(Desk);
++        match msg {
++            WM_COMMAND => {
++                let id = (wp.0 & 65535) as i32;
++                let code = (wp.0 >> 16) as u32;
++                let c = child(h, id);
++                if !IDS.contains(&id) || !shown(c) || lp.0 != c.0 as isize {
++                    return Some(LRESULT(0));
++                }
++                if id == QUERY && code == EN_CHANGE {
++                    self.layout(a);
++                } else if code == BN_CLICKED && id != QUERY {
++                    let valid = self
++                        .press
++                        .take()
++                        .is_none_or(|(target, stamp)| target != c || stamp == Stamp::of(a));
++                    if valid {
++                        self.act(a, id);
++                    }
++                }
++            }
++            WM_CONTEXTMENU
++                if [NOTES, DRAFT, MORE]
++                    .iter()
++                    .any(|id| child(h, *id).0 as usize == wp.0) =>
++            {
++                self.act(a, MORE)
++            }
++            WM_DRAWITEM if lp.0 != 0 => {
++                let item = unsafe { (lp.0 as *const DRAWITEMSTRUCT).read_unaligned() };
++                ink::button(&item, self.dpi.get().max(1), self.selected.get());
++                return Some(LRESULT(1));
++            }
++            WM_ERASEBKGND => return Some(LRESULT(1)),
++            WM_PAINT => {
++                let mut ps = PAINTSTRUCT::default();
++                let dc = unsafe { BeginPaint(h, &mut ps) };
++                self.paint(h, dc);
++                unsafe {
++                    let _ = EndPaint(h, &ps);
++                }
++            }
++            WM_PRINTCLIENT if wp.0 != 0 => self.paint(h, HDC(wp.0 as *mut _)),
++            _ => return None,
++        }
++        Some(LRESULT(0))
++    }
++}
+diff --git b/rust/src/win/studio_paint.rs b/rust/src/win/studio_paint.rs
+new file mode 100644
+index 0000000..aebd00f
+--- /dev/null
++++ b/rust/src/win/studio_paint.rs
+@@ -0,0 +1,314 @@
++//! Common owner-draw path for interactive and offscreen rendering. No polling.
++use super::*;
++use windows::Win32::UI::Controls::{ODS_DISABLED, ODS_FOCUS, ODS_HOTLIGHT, ODS_SELECTED};
++const fn rgb(c: u32) -> COLORREF {
++    COLORREF(c.swap_bytes() >> 8)
++}
++const TRAY: u32 = 0x101f28;
++const PANEL: u32 = 0x112730;
++const WHITE: u32 = 0xf5fbfe;
++const MINT: u32 = 0x79e3d6;
++const INK: u32 = 0x20323f;
++const GREEN: u32 = 0x00766d;
++const LIGHT: u32 = 0xf1f5f7;
++struct Canvas(HDC, u32);
++impl Canvas {
++    fn box_at(&self, r: RECT, c: u32) {
++        let p = |n| px(n, self.1);
++        let b = RECT {
++            left: p(r.left),
++            right: p(r.right),
++            top: p(r.top),
++            bottom: p(r.bottom),
++        };
++        // SAFETY: the painter borrows a live DC, the stock brush is never freed.
++        unsafe {
++            let old = SetDCBrushColor(self.0, rgb(c));
++            FillRect(self.0, &b, HBRUSH(GetStockObject(DC_BRUSH).0));
++            SetDCBrushColor(self.0, old);
++        }
++    }
++    fn label(&self, r: RECT, text: &str, sz: i32, weight: i32, c: u32) {
++        let p = |n| px(n, self.1);
++        let mut b = RECT {
++            left: p(r.left),
++            right: p(r.right),
++            top: p(r.top),
++            bottom: p(r.bottom),
++        };
++        let mut value: Vec<u16> = text.encode_utf16().collect();
++        let f = font(sz, weight, self.1);
++        // SAFETY: the text and selected font live through DrawTextW. Restore before deletion.
++        unsafe {
++            let state = SaveDC(self.0);
++            if state != 0 {
++                SelectObject(self.0, f.into());
++                SetBkMode(self.0, TRANSPARENT);
++                SetTextColor(self.0, rgb(c));
++                DrawTextW(
++                    self.0,
++                    &mut value,
++                    &mut b,
++                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
++                );
++                let _ = RestoreDC(self.0, state);
++            }
++            let _ = DeleteObject(f.into());
++        }
++    }
++    fn icon(&self, x: i32, y: i32, s: i32, kind: &str, c: u32) {
++        vista::icon(
++            self.0,
++            px(x, self.1),
++            px(y, self.1),
++            px(s, self.1),
++            kind,
++            rgb(c),
++        );
++    }
++    fn card(&self, b: RECT, rim: u32, bg: u32) {
++        self.box_at(b, rim);
++        self.box_at(
++            RECT {
++                left: b.left + 1,
++                right: b.right - 1,
++                top: b.top + 1,
++                bottom: b.bottom - 1,
++            },
++            bg,
++        );
++    }
++}
++impl Studio {
++    pub(super) fn paint(&self, h: HWND, dc: HDC) {
++        let d = self.dpi.get().max(1);
++        let (w, t) = bounds(h, d);
++        if w == 0 || t == 0 || dc.0.is_null() {
++            return;
++        }
++        let c = Canvas(dc, d);
++        let v = self.view.get();
++        vista::landscape(dc, px(w + 1, d), px(t + 1, d));
++        let x = if w > 810 { 90 } else { 16 };
++        let floor = t - tray(w);
++        if show_island(v, w, t) {
++            if w > 810 {
++                c.card(rect(7, 51, 52, 52), 0x445861, TRAY);
++            }
++            c.card(rect(x, 47, 232, 115), 0x35505a, PANEL);
++        }
++        c.box_at(rect(0, floor, w + 2, tray(w) + 2), TRAY);
++        c.box_at(rect(0, floor, w, 1), 0x29404a);
++        if w >= 790 {
++            c.label(
++                rect(w - 190, t - 43, 178, 34),
++                "УЧЕБНЫЙ ПРОФИЛЬ",
++                12,
++                600,
++                0xacc5cf,
++            );
++        }
++        if t > 395 && v == View::Desk {
++            c.label(
++                rect(w - 293, floor - 51, 280, 36),
++                "O P T I M A     /     Правки до выхода",
++                13,
++                600,
++                0xc0d1db,
++            );
++        }
++        match v {
++            View::Desk => {}
++            View::Files => {
++                let b = file_box(w, t);
++                let x = b.left;
++                let y = b.top;
++                let n = b.right - x;
++                c.box_at(rect(x + 4, y + 7, n, b.bottom - y), 0x0d1e26);
++                c.card(b, 0x768992, 0xffffff);
++                c.box_at(rect(x + 1, y + 1, n - 2, 38), LIGHT);
++                c.icon(x + 17, y + 11, 18, "folder", INK);
++                c.label(
++                    rect(x + 46, y + 1, n - 110, 37),
++                    "Проводник    ›    Загрузки",
++                    15,
++                    600,
++                    INK,
++                );
++                if n >= 560 {
++                    for (left, title) in [(56, "Имя"), (n - 334, "Тип"), (n - 166, "За месяц")]
++                    {
++                        c.label(rect(x + left, y + 42, 145, 32), title, 13, 600, 0x587080);
++                    }
++                    for pos in [n - 348, n - 180] {
++                        c.box_at(rect(x + pos, y + 46, 1, 24), 0xd9e2e8);
++                    }
++                } else {
++                    c.label(
++                        rect(x + 24, y + 43, n - 55, 30),
++                        "Документ и месяц",
++                        13,
++                        600,
++                        0x587080,
++                    );
++                }
++                c.box_at(rect(x + 12, y + 76, n - 24, 1), 0xd9e2e8);
++                c.box_at(rect(x + 1, b.bottom - 42, n - 2, 41), LIGHT);
++                c.label(
++                    rect(x + 18, b.bottom - 42, n - 148, 41),
++                    if self.selected.get().is_some() && n > 475 {
++                        "Учебные файлы: 2     ·     Выбрано: 1"
++                    } else {
++                        "Учебные файлы: 2"
++                    },
++                    13,
++                    400,
++                    0x455b67,
++                );
++            }
++            View::Search => {
++                let n = (w - 48).min(410);
++                c.card(rect(12, floor - 154, n + 20, 144), 0x546a70, PANEL);
++                c.label(
++                    rect(26, floor - 151, n, 35),
++                    "Поиск    /    Учебный стол",
++                    14,
++                    600,
++                    WHITE,
++                );
++                c.box_at(rect(22, floor - 111, n, 35), 0xffffff);
++            }
++            View::Move => {
++                let b = child_box(h, child(h, BACK));
++                let x = b.left * 96 / d as i32;
++                let y = b.top * 96 / d as i32;
++                c.card(rect(x - 5, y - 80, 282, 123), 0x8eabb0, LIGHT);
++                c.label(
++                    rect(x + 10, y - 78, 260, 32),
++                    if shown(child(h, MOVE)) {
++                        "Требования"
++                    } else {
++                        "Нет свободных столов"
++                    },
++                    13,
++                    600,
++                    0x52626d,
++                );
++            }
++        }
++        if !self.hint.get().is_empty() {
++            c.box_at(rect(10, floor - 48, 380, 36), PANEL);
++            c.label(
++                rect(20, floor - 48, 360, 36),
++                self.hint.get(),
++                13,
++                600,
++                WHITE,
++            );
++        }
++    }
++}
++pub(in super::super) fn button(item: &DRAWITEMSTRUCT, d: u32, selected: Option<u32>) {
++    let c = Canvas(item.hDC, d);
++    let id = item.CtlID as i32;
++    let w = item.rcItem.right * 96 / d as i32;
++    let t = item.rcItem.bottom * 96 / d as i32;
++    let state = item.itemState.0;
++    let light = matches!(
++        id,
++        100..=113 | FIRST | SECOND | MOVE | BACK | OPEN | DISMISS
++    );
++    let hot = state & (ODS_SELECTED.0 | ODS_HOTLIGHT.0) != 0;
++    let picked = matches!(id, FIRST | SECOND) && selected == Some(BILLS[(id - FIRST) as usize].id);
++    let fg = if state & ODS_DISABLED.0 != 0 {
++        0x778893
++    } else if light {
++        INK
++    } else {
++        WHITE
++    };
++    let accent = if light { GREEN } else { MINT };
++    let bg = if light {
++        if hot || picked {
++            0xdaf1ed
++        } else if matches!(id, FIRST | SECOND) {
++            0xffffff
++        } else {
++            LIGHT
++        }
++    } else if hot {
++        0x325363
++    } else {
++        match id {
++            FILES | RESULT => 0x20444d,
++            NOTES => PANEL,
++            SEARCH | MENU | DRAFT | PAYMENT | MORE => 0x243b45,
++            _ => TRAY,
++        }
++    };
++    c.box_at(rect(0, 0, w + 2, t + 2), bg);
++    let title = get_text(item.hwndItem);
++    let (name, sub) = title.split_once('\n').unwrap_or((&title, ""));
++    let kind = match id {
++        FILES => "download",
++        NOTES | DRAFT => "book",
++        SEARCH => "search",
++        SPACES => "desk",
++        FIRST | SECOND | PAYMENT => "receipt",
++        MENU => "folder",
++        MORE => "menu",
++        DISMISS => "close",
++        _ => "",
++    };
++    let only = matches!(id, MENU | MORE | DISMISS);
++    if !kind.is_empty() {
++        c.icon(
++            if only { (w - 18) / 2 } else { 12 },
++            (t - 18) / 2,
++            18,
++            kind,
++            accent,
++        );
++    }
++    if matches!(id, FIRST | SECOND) && w >= 532 {
++        let bill = BILLS[(id - FIRST) as usize];
++        c.label(rect(42, 0, w - 380, t), bill.name, 15, 400, fg);
++        c.label(rect(w - 320, 0, 158, t), "Квитанция", 14, 400, 0x52626d);
++        c.label(rect(w - 152, 0, 142, t), bill.month, 14, 400, fg);
++    } else if !only {
++        let x = if kind.is_empty() { 10 } else { 42 };
++        let weight = if matches!(id, FIRST | SECOND | 100..=113) {
++            400
++        } else {
++            600
++        };
++        c.label(
++            rect(
++                x,
++                if sub.is_empty() { 0 } else { 6 },
++                w - x - 6,
++                if sub.is_empty() { t } else { 21 },
++            ),
++            name,
++            14,
++            weight,
++            if matches!(id, MOVE | OPEN) { GREEN } else { fg },
++        );
++        if !sub.is_empty() {
++            c.label(rect(x, 25, w - x - 4, 23), sub, 13, 400, MINT);
++        }
++        if id == FILES {
++            c.label(rect(w - 25, 0, 20, t), "›", 21, 400, WHITE);
++        }
++    }
++    if matches!(id, DRAFT | PAYMENT) {
++        c.box_at(rect(8, t - 3, w - 16, 2), MINT);
++    }
++    if picked || state & ODS_FOCUS.0 != 0 {
++        let r = rect(1, 1, w - 2, t - 2);
++        c.box_at(rect(1, 1, w - 2, 2), accent);
++        c.box_at(rect(1, r.bottom - 2, w - 2, 2), accent);
++        c.box_at(rect(1, 1, 2, t - 2), accent);
++        c.box_at(rect(r.right - 2, 1, 2, t - 2), accent);
++    }
++}
+diff --git b/rust/src/win/studio_tests.rs b/rust/src/win/studio_tests.rs
+new file mode 100644
+index 0000000..1a4deb4
+--- /dev/null
++++ b/rust/src/win/studio_tests.rs
+@@ -0,0 +1,195 @@
++use super::*;
++use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL, EM_UNDO};
++
++fn sample(a: &Host, role: Role, name: &str) {
++    let h = hidden_root(a, role);
++    let mut r = RECT::default();
++    unsafe { GetClientRect(h, &mut r) }.unwrap();
++    let pixels = raster::capture(a, role);
++    assert_eq!(pixels.len(), (r.right * r.bottom * 4) as usize);
++    assert!(pixels.windows(2).any(|p| p[0] != p[1]));
++    // Only the isolated build's own target, never the owner's desktop or a visible window.
++    let dir = std::env::current_exe().unwrap();
++    let dir = dir.parent().unwrap().join("studio-frames");
++    std::fs::create_dir_all(&dir).unwrap();
++    std::fs::write(
++        dir.join(format!("{name}-{}x{}.bgra", r.right, r.bottom)),
++        pixels,
++    )
++    .unwrap();
++}
++fn press(a: &Host, id: i32) {
++    let b = available(a.root(Desk), id);
++    queue(a, b, WM_LBUTTONDOWN, 1, INSIDE);
++    queue(a, b, WM_LBUTTONUP, 0, INSIDE);
++}
++fn key_h(a: &Host, k: usize) {
++    let h = own_focus(a);
++    queue(a, h, WM_KEYDOWN, k, 1);
++    queue(a, h, WM_KEYUP, k, 0xc0000001);
++}
++#[test]
++fn h_native_journey() {
++    for (selection, via_search) in [(true, true), (true, false), (false, false)] {
++        let a = Host::new(true, Default::default()).unwrap();
++        a.pilot.set(true);
++        assert!(a.start());
++        let h = hidden_root(&a, Desk);
++        assert!(a.entry(Book).is_none() && a.entry(Receipt).is_none());
++        sample(&a, Desk, "01-desk");
++        press(&a, 301);
++        let dec = available(h, 311);
++        assert!(get_text(dec).contains("Декабрь"));
++        press(&a, 311);
++        assert!(a.entry(Receipt).is_none());
++        sample(&a, Desk, "02-files");
++        if selection {
++            key_h(&a, 13);
++        } else {
++            queue(&a, dec, WM_LBUTTONDBLCLK, 1, INSIDE);
++            queue(&a, dec, WM_LBUTTONUP, 0, INSIDE);
++        }
++        let receipt = a.entry(Receipt).unwrap();
++        assert_eq!(a.active(), Some(Receipt));
++        assert!(get_text(child(receipt.h, 103)).contains("1 260 ₽"));
++        assert!(get_text(child(receipt.h, 104)).contains("15 января"));
++        sample(&a, Receipt, "03-receipt");
++        assert!(a.activate(Desk));
++        press(&a, 302);
++        let b = a.entry(Book).unwrap();
++        let e = child(b.h, 105);
++        assert_eq!(own_focus(&a), e);
++        let text = if selection {
++            "ABCD"
++        } else {
++            "Сверить срок"
++        };
++        for c in text.encode_utf16() {
++            queue(&a, own_focus(&a), WM_CHAR, c.into(), 1);
++        }
++        assert_eq!(get_text(e), text);
++        if selection {
++            send(e, EM_SETSEL, 1, 3);
++        }
++        let caret = send(e, EM_GETSEL, 0, 0);
++        if !selection {
++            sample(&a, Book, "04-note");
++        }
++        assert!(a.activate(Desk));
++        press(&a, 307);
++        assert!(shown(child(h, 313)));
++        sample(&a, Desk, "05-menu");
++        press(&a, 313);
++        assert_eq!(a.document_space(Book), 2);
++        assert_eq!(a.document_space(Receipt), 1);
++        assert_eq!(a.space_number(), 1);
++        assert!(!shown(child(h, 306)));
++        assert!(get_text(available(h, 302)).contains("Стол 2"));
++        assert!(get_text(child(h, 302)).contains("правки"));
++        key_h(&a, 0x72);
++        let query = available(h, 309);
++        assert_eq!(own_focus(&a), query);
++        for ch in "загр".encode_utf16() {
++            queue(&a, own_focus(&a), WM_CHAR, ch.into(), 1);
++        }
++        assert_eq!(get_text(query), "загр");
++        assert!(get_text(available(h, 315)).contains("Загрузки"));
++        if !selection {
++            sample(&a, Desk, "05-search");
++        }
++        key_h(&a, 27);
++        assert_eq!(own_focus(&a), child(h, 303));
++        assert_eq!(a.pilot_calls.get(), 0);
++        assert!(!shown(child(h, 311)));
++        assert_eq!(a.space_number(), 1);
++        sample(&a, Desk, "06-escape");
++        let before = a.activations.get();
++        if via_search {
++            key_h(&a, 0x72);
++            set_text(available(h, 309), "книга");
++            assert!(get_text(available(h, 315)).contains("Требования"));
++            key_h(&a, 13);
++        } else {
++            press(&a, 302);
++        }
++        assert_eq!(a.activations.get(), before + 1);
++        assert!(a.live(&b) && a.live(&receipt));
++        assert_eq!(a.space_number(), 2);
++        assert_eq!(own_focus(&a), e);
++        assert_eq!(send(e, EM_GETSEL, 0, 0), caret);
++        queue(&a, own_focus(&a), WM_CHAR, 33, 1);
++        assert_eq!(
++            get_text(e),
++            if selection {
++                "A!D"
++            } else {
++                "Сверить срок!"
++            }
++        );
++        if selection {
++            assert_ne!(send(e, EM_UNDO, 0, 0), 0);
++            assert_eq!(get_text(e), "ABCD");
++        } else {
++            sample(&a, Book, "07-continued");
++        }
++        assert_eq!(a.pilot_calls.get(), 0);
++        assert!(a.folders.requests.borrow().is_empty());
++        assert!(get_text(child(receipt.h, 103)).contains("1 260 ₽"));
++        assert!(get_text(child(receipt.h, 104)).contains("15 января"));
++        assert!(a.activate(Desk));
++        a.confirm.set(false);
++        assert!(a.close(&a.entry(Desk).unwrap()));
++        assert!(a.live(&b) && a.studio.dirty(&a));
++        a.confirm.set(true);
++        assert!(a.close(&a.entry(Desk).unwrap()));
++        assert!(a.quit.get() && !a.live(&b) && !a.live(&receipt));
++        a.shutdown();
++    }
++}
++
++#[test]
++fn h_local_downloads_cancel_and_fresh_keyboard_choice() {
++    let a = Host::new(true, Default::default()).unwrap();
++    a.pilot.set(true);
++    assert!(a.start());
++    let h = hidden_root(&a, Desk);
++    key_h(&a, 0x72);
++    let result = available(h, 315);
++    queue(&a, result, WM_LBUTTONDOWN, 1, INSIDE);
++    key_h(&a, 27);
++    queue(&a, result, WM_LBUTTONUP, 0, INSIDE);
++    assert!(!shown(child(h, 310)) && !shown(result));
++    assert_eq!(own_focus(&a), child(h, 303));
++    key_h(&a, 0x72);
++    key_h(&a, 13);
++    assert_eq!(own_focus(&a), available(h, 310));
++    key_h(&a, 13);
++    let r = a.entry(Receipt).unwrap();
++    assert!(get_text(child(r.h, 103)).contains("730 ₽"));
++    assert!(get_text(child(r.h, 104)).contains("22 января"));
++    assert_eq!(a.pilot_calls.get(), 0);
++    assert!(a.folders.requests.borrow().is_empty());
++    a.shutdown();
++}
++
++#[test]
++fn h_stale_press_must_not_reopen_closed_editor() {
++    let a = Host::new(true, Default::default()).unwrap();
++    a.pilot.set(true);
++    assert!(a.start());
++    let h = hidden_root(&a, Desk);
++    press(&a, 302);
++    let old = a.entry(Book).unwrap();
++    assert!(a.activate(Desk));
++    let tile = available(h, 302);
++    queue(&a, tile, WM_LBUTTONDOWN, 1, INSIDE);
++    assert!(a.close(&old));
++    assert_eq!(get_text(tile), "Требования");
++    queue(&a, tile, WM_LBUTTONUP, 0, INSIDE);
++    assert!(a.entry(Book).is_none());
++    press(&a, 302);
++    let fresh = a.entry(Book).unwrap();
++    assert_ne!(fresh.epoch, old.epoch);
++    assert_eq!(own_focus(&a), child(fresh.h, 105));
++    a.shutdown();
++}
+diff --git b/rust/src/win/vista.rs b/rust/src/win/vista.rs
+new file mode 100644
+index 0000000..dbe2f07
+--- /dev/null
++++ b/rust/src/win/vista.rs
+@@ -0,0 +1,670 @@
++//! Optima H: the Concept 04 «Уступ» wallpaper and independent line glyphs.
++//! Both entry points borrow a live, pixel-mapped DC on its UI thread. They draw
++//! synchronously and never retain the DC, register timers or invalidate windows.
++use super::*;
++
++// Signed 27-bit region coordinates; keep the caller's clip inside this range.
++const COORD_MIN: i32 = -(1 << 26);
++const COORD_MAX: i32 = (1 << 26) - 1;
++
++struct SavedDc {
++    dc: HDC,
++    level: i32,
++}
++
++impl SavedDc {
++    fn new(dc: HDC) -> Option<Self> {
++        if dc.is_invalid() {
++            return None;
++        }
++        // SAFETY: the live caller-owned DC is borrowed only for this paint call.
++        let level = unsafe { SaveDC(dc) };
++        (level != 0).then_some(Self { dc, level })
++    }
++
++    fn clip(&self, r: RECT) -> bool {
++        // SAFETY: valid bounds and a live, saved DC; the original clip is restored.
++        let region = unsafe { IntersectClipRect(self.dc, r.left, r.top, r.right, r.bottom) };
++        region.0 != ERROR && region != NULLREGION
++    }
++
++    fn restore(&mut self) -> bool {
++        if self.level != 0 {
++            // SAFETY: this is the level saved above on this same DC.
++            if !unsafe { RestoreDC(self.dc, self.level) }.as_bool() {
++                return false;
++            }
++            self.level = 0;
++        }
++        true
++    }
++}
++
++impl Drop for SavedDc {
++    fn drop(&mut self) {
++        // Best effort on early return, or once more if explicit restoration failed.
++        let _ = self.restore();
++    }
++}
++
++fn select(dc: HDC, object: HGDIOBJ) -> Option<HGDIOBJ> {
++    if object.is_invalid() {
++        return None;
++    }
++    // SAFETY: the handle is a live pen/brush or its predecessor, used on a saved DC.
++    let previous = unsafe { SelectObject(dc, object) };
++    (!previous.is_invalid()).then_some(previous)
++}
++
++fn stock(dc: HDC, kind: GET_STOCK_OBJECT_FLAGS) -> bool {
++    // SAFETY: the stock object is borrowed from GDI and must not be deleted.
++    select(dc, unsafe { GetStockObject(kind) }).is_some()
++}
++
++fn copy_pen(dc: HDC) -> bool {
++    // SAFETY: the raster mix is changed only on a saved DC.
++    unsafe { SetROP2(dc, R2_COPYPEN) != 0 }
++}
++
++type Tone = [u8; 3];
++
++fn colorref([r, g, b]: Tone) -> COLORREF {
++    COLORREF(u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16))
++}
++
++fn mix(a: Tone, b: Tone, t: f64) -> Tone {
++    let t = t.clamp(0.0, 1.0);
++    std::array::from_fn(|i| (f64::from(a[i]) * (1.0 - t) + f64::from(b[i]) * t).round() as u8)
++}
++
++#[derive(Clone, Copy)]
++struct Scene {
++    sx: f64,
++    sy: f64,
++    left: f64,
++    top: f64,
++}
++
++impl Scene {
++    fn new(width: i32, height: i32) -> Self {
++        let (w, h) = (f64::from(width), f64::from(height));
++        let cover = (w / 1600.0).max(h / 1000.0);
++        // Cover at 63% as in .wall. Limit horizontal crop on portrait windows
++        // so the lake and the warm ridge on the right stay in frame.
++        let sx = cover.min(w / 1360.0);
++        Self {
++            sx,
++            sy: cover,
++            left: (w - 1600.0 * sx) * 0.63,
++            top: (h - 1000.0 * cover) * 0.5,
++        }
++    }
++
++    fn point(self, x: i32, y: i32) -> POINT {
++        POINT {
++            x: (self.left + f64::from(x) * self.sx).round() as i32,
++            y: (self.top + f64::from(y) * self.sy).round() as i32,
++        }
++    }
++
++    fn shade(x: i32, color: Tone) -> Tone {
++        // Bake the quiet left-hand scrim into opaque GDI colors, not a window effect.
++        mix(
++            color,
++            [6, 21, 34],
++            0.58 * (1.0 - f64::from(x) / 928.0).max(0.0),
++        )
++    }
++
++    fn vertex(self, x: i32, y: i32, color: Tone) -> TRIVERTEX {
++        let p = self.point(x, y);
++        let [r, g, b] = Self::shade(x, color);
++        TRIVERTEX {
++            x: p.x,
++            y: p.y,
++            Red: u16::from(r) << 8,
++            Green: u16::from(g) << 8,
++            Blue: u16::from(b) << 8,
++            Alpha: 0,
++        }
++    }
++
++    // Each column is (x, upper edge, lower edge) in the 1600 × 1000 design space.
++    fn band(
++        self,
++        dc: HDC,
++        columns: &[(i32, i32, i32)],
++        tone: impl Fn(i32, i32, bool) -> Tone,
++    ) -> bool {
++        const MAX_COLUMNS: usize = 32;
++        if columns.len() < 2 || columns.len() > MAX_COLUMNS {
++            return false;
++        }
++        let mut vertices = [TRIVERTEX::default(); MAX_COLUMNS * 2];
++        for (pair, &(x, top, bottom)) in vertices.as_chunks_mut::<2>().0.iter_mut().zip(columns) {
++            pair[0] = self.vertex(x, top, tone(x, top, false));
++            pair[1] = self.vertex(x, bottom, tone(x, bottom, true));
++        }
++        let mut mesh = [GRADIENT_TRIANGLE::default(); (MAX_COLUMNS - 1) * 2];
++        let mut count = 0;
++        for i in (0..(columns.len() - 1) * 2).step_by(2) {
++            for [a, b, c] in [[i, i + 2, i + 1], [i + 2, i + 3, i + 1]] {
++                let [p, q, r] = [vertices[a], vertices[b], vertices[c]];
++                let (ux, uy) = (
++                    i64::from(q.x) - i64::from(p.x),
++                    i64::from(q.y) - i64::from(p.y),
++                );
++                let (vx, vy) = (
++                    i64::from(r.x) - i64::from(p.x),
++                    i64::from(r.y) - i64::from(p.y),
++                );
++                if ux * vy == uy * vx {
++                    continue; // a taper or subpixel interval on a tiny client
++                }
++                mesh[count] = GRADIENT_TRIANGLE {
++                    Vertex1: a as u32,
++                    Vertex2: b as u32,
++                    Vertex3: c as u32,
++                };
++                count += 1;
++            }
++        }
++        if count == 0 {
++            return true;
++        }
++        // SAFETY: the live DC is clipped. The mesh contains `count` triangles,
++        // all indices refer to the supplied vertices, and GDI retains neither array.
++        unsafe {
++            GradientFill(
++                dc,
++                &vertices[..columns.len() * 2],
++                mesh.as_ptr().cast(),
++                count as u32,
++                GRADIENT_FILL_TRIANGLE,
++            )
++            .as_bool()
++        }
++    }
++
++    fn wash(self, dc: HDC, y0: i32, y1: i32, a: Tone, b: Tone) -> bool {
++        self.band(
++            dc,
++            &[(0, y0, y1), (928, y0, y1), (1600, y0, y1)],
++            |_, _, lower| {
++                if lower { b } else { a }
++            },
++        )
++    }
++
++    fn disk(self, dc: HDC) -> bool {
++        let low = self.point(1208, 347);
++        let high = self.point(1296, 435);
++        if low.x >= high.x || low.y >= high.y {
++            return true;
++        }
++        // SAFETY: the saved DC has the stock DC_BRUSH and NULL_PEN selected.
++        // Ellipse uses only the supplied bounds; no GDI object is created here.
++        unsafe {
++            SetDCBrushColor(dc, colorref([209, 157, 111])).0 != u32::MAX
++                && Ellipse(dc, low.x, low.y, high.x, high.y).as_bool()
++        }
++    }
++}
++
++const FAR: &[(i32, i32, i32)] = &[
++    (0, 486, 521),
++    (135, 467, 521),
++    (307, 477, 521),
++    (458, 418, 521),
++    (496, 407, 521),
++    (534, 413, 521),
++    (615, 442, 521),
++    (726, 404, 521),
++    (754, 401, 521),
++    (784, 410, 521),
++    (917, 468, 521),
++    (1005, 477, 521),
++    (1109, 446, 521),
++    (1186, 465, 521),
++    (1282, 429, 521),
++    (1310, 425, 521),
++    (1337, 431, 521),
++    (1425, 470, 521),
++    (1600, 441, 521),
++];
++const MID: &[(i32, i32, i32)] = &[
++    (0, 466, 521),
++    (153, 438, 521),
++    (235, 433, 521),
++    (324, 448, 521),
++    (515, 500, 521),
++    (643, 483, 521),
++    (722, 498, 521),
++    (855, 477, 521),
++    (949, 504, 521),
++    (1096, 512, 521),
++    (1202, 493, 521),
++    (1290, 500, 521),
++    (1442, 446, 521),
++    (1600, 464, 521),
++];
++const LEFT_BANK: &[(i32, i32, i32)] = &[
++    (0, 414, 1000),
++    (105, 424, 1000),
++    (192, 442, 992),
++    (256, 471, 910),
++    (374, 533, 853),
++    (484, 550, 793),
++    (553, 563, 739),
++    (628, 590, 687),
++    (719, 616, 645),
++    (786, 633, 633),
++];
++const RIGHT_BANK: &[(i32, i32, i32)] = &[
++    (970, 632, 632),
++    (1070, 609, 684),
++    (1150, 574, 748),
++    (1230, 546, 805),
++    (1310, 502, 893),
++    (1402, 477, 955),
++    (1492, 422, 1000),
++    (1600, 396, 1000),
++];
++const GOLD_EDGE: &[(i32, i32, i32)] = &[
++    (1150, 574, 574),
++    (1230, 546, 548),
++    (1310, 502, 505),
++    (1402, 477, 481),
++    (1492, 422, 425),
++    (1555, 407, 410),
++    (1600, 396, 397),
++];
++
++fn lake(y: i32) -> Tone {
++    if y <= 646 {
++        mix([52, 75, 71], [34, 62, 64], f64::from(y - 521) / 125.0)
++    } else {
++        mix([34, 62, 64], [11, 24, 30], f64::from(y - 646) / 354.0)
++    }
++}
++
++fn wall(dc: HDC, s: Scene) -> bool {
++    if !s.wash(dc, 0, 460, [16, 28, 36], [39, 64, 68])
++        || !s.wash(dc, 460, 521, [39, 64, 68], [54, 74, 74])
++        || !s.disk(dc)
++        || !s.band(
++            dc,
++            &[
++                (360, 451, 451),
++                (928, 453, 455),
++                (1252, 451, 457),
++                (1600, 449, 455),
++            ],
++            |x, _, lower| {
++                let light = (1.0 - f64::from((x - 1252).abs()) / 890.0).max(0.0);
++                mix(
++                    [39, 64, 68],
++                    [174, 126, 87],
++                    light * if lower { 0.18 } else { 0.45 },
++                )
++            },
++        )
++        || !s.band(
++            dc,
++            FAR,
++            |_, _, lower| if lower { [42, 63, 64] } else { [55, 76, 72] },
++        )
++        || !s.band(
++            dc,
++            MID,
++            |_, _, lower| if lower { [30, 52, 56] } else { [38, 62, 62] },
++        )
++        || !s.wash(dc, 521, 646, lake(521), lake(646))
++        || !s.wash(dc, 646, 1000, lake(646), lake(1000))
++    {
++        return false;
++    }
++
++    // Low-contrast silhouettes fall away from the shore into the water gradient.
++    let reflection = [
++        (0, 521, 654),
++        (146, 521, 641),
++        (324, 521, 629),
++        (504, 521, 581),
++        (648, 521, 596),
++        (750, 521, 576),
++        (850, 521, 601),
++        (928, 521, 572),
++        (1100, 521, 552),
++        (1210, 521, 579),
++        (1300, 521, 570),
++        (1442, 521, 632),
++        (1600, 521, 616),
++    ];
++    if !s.band(dc, &reflection, |_, y, lower| {
++        if lower {
++            lake(y)
++        } else {
++            mix(lake(y), [24, 45, 50], 0.48)
++        }
++    }) {
++        return false;
++    }
++    for (x0, x1, y, depth, shine) in [
++        (1040, 1455, 530, 2, 0.24),
++        (1125, 1388, 546, 2, 0.26),
++        (1160, 1400, 567, 3, 0.22),
++        (1178, 1345, 593, 3, 0.19),
++        (1086, 1308, 625, 3, 0.14),
++        (1060, 1240, 662, 2, 0.10),
++    ] {
++        let middle = (x0 + x1) / 2;
++        if !s.band(
++            dc,
++            &[(x0, y, y), (middle, y, y + depth), (x1, y, y)],
++            |x, py, _| {
++                mix(
++                    lake(py),
++                    [164, 125, 87],
++                    if x == middle { shine } else { 0.0 },
++                )
++            },
++        ) {
++            return false;
++        }
++    }
++
++    s.band(dc, LEFT_BANK, |_, _, lower| {
++        if lower { [12, 27, 33] } else { [25, 47, 52] }
++    }) && s.band(
++        dc,
++        &[
++            (0, 611, 1000),
++            (148, 630, 1000),
++            (285, 686, 1000),
++            (405, 740, 1000),
++            (566, 817, 1000),
++            (752, 916, 1000),
++            (882, 1000, 1000),
++        ],
++        |_, _, lower| if lower { [9, 20, 26] } else { [16, 35, 41] },
++    ) && s.band(dc, RIGHT_BANK, |x, y, lower| {
++        if lower {
++            lake(y)
++        } else {
++            mix([26, 48, 51], [50, 67, 63], f64::from(x - 970) / 630.0)
++        }
++    }) && s.band(
++        dc,
++        &[
++            (1040, 1000, 1000),
++            (1160, 882, 1000),
++            (1290, 797, 1000),
++            (1420, 703, 1000),
++            (1505, 670, 1000),
++            (1600, 604, 1000),
++        ],
++        |_, _, lower| if lower { [10, 23, 28] } else { [18, 38, 42] },
++    ) && s.band(dc, GOLD_EDGE, |x, _, lower| {
++        let warm = (f64::from(x - 1150) / 342.0).min(1.0)
++            * (1.0 - 0.58 * (f64::from(x - 1492) / 108.0).max(0.0));
++        mix(
++            [32, 54, 54],
++            [207, 151, 94],
++            warm * if lower { 0.43 } else { 0.88 },
++        )
++    })
++}
++
++pub(super) fn landscape(dc: HDC, width: i32, height: i32) {
++    // Also leave headroom for the offscreen part of the covered scene.
++    if !(1..=COORD_MAX / 2).contains(&width) || !(1..=COORD_MAX / 2).contains(&height) {
++        return;
++    }
++    let r = RECT {
++        left: 0,
++        top: 0,
++        right: width,
++        bottom: height,
++    };
++    let Some(saved) = SavedDc::new(dc) else {
++        return;
++    };
++    if !saved.clip(r) {
++        return;
++    }
++    if stock(dc, DC_BRUSH)
++        && stock(dc, NULL_PEN)
++        && copy_pen(dc)
++        && wall(dc, Scene::new(width, height))
++    {
++        return;
++    }
++    // Fall back to an opaque dark-teal field if a device rejects the mesh.
++    // The paint helper checks FillRect and releases its unselected brush.
++    let _ = paint::fill(dc, r, colorref([18, 37, 43]));
++}
++
++// A doubled 24-unit viewbox keeps half-grid coordinates from Concept 04.
++fn glyph(kind: &str) -> &'static [&'static [(i32, i32)]] {
++    match kind {
++        "folder" => &[
++            &[
++                (7, 39),
++                (5, 37),
++                (5, 13),
++                (8, 9),
++                (16, 9),
++                (21, 13),
++                (35, 13),
++                (38, 17),
++                (38, 21),
++            ],
++            &[
++                (7, 39),
++                (12, 23),
++                (14, 21),
++                (41, 21),
++                (43, 23),
++                (38, 37),
++                (35, 39),
++                (7, 39),
++            ],
++        ],
++        "download" => &[
++            &[(24, 6), (24, 27)],
++            &[(16, 19), (24, 27), (32, 19)],
++            &[
++                (6, 28),
++                (12, 28),
++                (16, 33),
++                (32, 33),
++                (36, 28),
++                (42, 28),
++                (42, 37),
++                (39, 40),
++                (9, 40),
++                (6, 37),
++                (6, 28),
++            ],
++        ],
++        "book" => &[&[
++            (24, 12),
++            (18, 9),
++            (11, 7),
++            (5, 8),
++            (5, 38),
++            (11, 37),
++            (18, 38),
++            (24, 42),
++            (30, 38),
++            (37, 37),
++            (43, 38),
++            (43, 8),
++            (37, 7),
++            (30, 9),
++            (24, 12),
++            (24, 42),
++        ]],
++        "search" => &[
++            &[
++                (21, 9),
++                (26, 10),
++                (30, 13),
++                (32, 17),
++                (33, 21),
++                (32, 26),
++                (29, 30),
++                (26, 32),
++                (21, 33),
++                (16, 32),
++                (12, 29),
++                (10, 26),
++                (9, 21),
++                (10, 16),
++                (13, 12),
++                (17, 10),
++                (21, 9),
++            ],
++            &[(30, 30), (40, 40)],
++        ],
++        "desk" => &[
++            &[
++                (18, 27),
++                (8, 27),
++                (6, 25),
++                (6, 10),
++                (8, 8),
++                (29, 8),
++                (31, 10),
++                (31, 21),
++            ],
++            &[
++                (21, 21),
++                (40, 21),
++                (42, 23),
++                (42, 35),
++                (40, 37),
++                (21, 37),
++                (18, 35),
++                (18, 23),
++                (21, 21),
++            ],
++            &[(30, 37), (30, 42)],
++            &[(24, 42), (36, 42)],
++        ],
++        "receipt" => &[
++            &[
++                (10, 7),
++                (38, 7),
++                (38, 41),
++                (33, 37),
++                (29, 41),
++                (24, 37),
++                (19, 41),
++                (15, 37),
++                (10, 41),
++                (10, 7),
++            ],
++            &[(16, 15), (32, 15)],
++            &[(16, 22), (32, 22)],
++            &[(23, 29), (32, 29)],
++        ],
++        "close" => &[&[(12, 12), (36, 36)], &[(36, 12), (12, 36)]],
++        "menu" => &[
++            &[(9, 12), (39, 12)],
++            &[(9, 24), (39, 24)],
++            &[(9, 36), (39, 36)],
++        ],
++        "back" => &[&[(29, 12), (17, 24), (29, 36)]],
++        _ => &[
++            &[
++                (14, 6),
++                (28, 6),
++                (38, 16),
++                (38, 39),
++                (35, 42),
++                (13, 42),
++                (10, 39),
++                (10, 10),
++                (14, 6),
++            ],
++            &[(28, 6), (28, 16), (38, 16)],
++        ],
++    }
++}
++
++fn outline(dc: HDC, x: i32, y: i32, size: i32, kind: &str) -> bool {
++    let grid = |v| ((i64::from(v) * i64::from(size - 1) + 24) / 48) as i32;
++    for path in glyph(kind) {
++        let mut points = [POINT::default(); 17];
++        for (p, &(u, v)) in points.iter_mut().zip(*path) {
++            *p = POINT {
++                x: x + grid(u),
++                y: y + grid(v),
++            };
++        }
++        // SAFETY: the caller keeps the pen selected on this saved DC. Polyline
++        // reads a bounded local POINT slice and does not change the current position.
++        if !unsafe { Polyline(dc, &points[..path.len()]) }.as_bool() {
++            return false;
++        }
++    }
++    true
++}
++
++pub(super) fn icon(dc: HDC, x: i32, y: i32, size: i32, kind: &str, color: COLORREF) {
++    if size <= 0 || x < COORD_MIN || y < COORD_MIN {
++        return;
++    }
++    let (Some(right), Some(bottom)) = (x.checked_add(size), y.checked_add(size)) else {
++        return;
++    };
++    if right > COORD_MAX || bottom > COORD_MAX {
++        return;
++    }
++    let Some(mut saved) = SavedDc::new(dc) else {
++        return;
++    };
++    let r = RECT {
++        left: x,
++        top: y,
++        right,
++        bottom,
++    };
++    if !saved.clip(r) || !copy_pen(dc) {
++        return;
++    }
++    if size < 4 {
++        let _ = paint::fill(
++            dc,
++            RECT {
++                left: x + size / 2,
++                top: y + size / 2,
++                right: x + size / 2 + 1,
++                bottom: y + size / 2 + 1,
++            },
++            color,
++        );
++        return;
++    }
++    let weight = ((i64::from(size) * 17 + 120) / 240).max(1) as i32;
++    // SAFETY: solid pen, positive bounded width and value-only color. We own it
++    // and deselect it from the caller's DC before deleting it.
++    let pen = unsafe { CreatePen(PS_SOLID, weight, color) };
++    if pen.is_invalid() {
++        return;
++    }
++    let previous = select(dc, pen.into());
++    if previous.is_some() {
++        // A failed segment stops the outline; still run the same cleanup below.
++        let _ = outline(dc, x, y, size, kind);
++    }
++    if !saved.restore() && previous.is_some_and(|old| select(dc, old).is_none()) && !saved.restore()
++    {
++        return; // GDI could not deselect the pen; do not delete a selected object.
++    }
++    // SAFETY: the pen was never selected, or has been deselected by restoration
++    // or by reselecting its predecessor. It is not a stock pen.
++    let _ = unsafe { DeleteObject(pen.into()) };
++}
+diff --git a/rust/src/win/workspace_tests.rs b/rust/src/win/workspace_tests.rs
+index 52c93dc..0486d39 100644
+--- a/rust/src/win/workspace_tests.rs
++++ b/rust/src/win/workspace_tests.rs
+@@ -3,10 +3,14 @@ use super::Role::{Book, Desk, Receipt};
+ use super::checks::{click, send, start};
+ #[path = "mixed_tests.rs"]
+ mod mixed_tests;
++#[path = "move_new_tests.rs"]
++mod move_new_tests;
+ #[path = "notice_tests.rs"]
+ mod notice_tests;
+ #[path = "return_tests.rs"]
+ mod return_tests;
++#[path = "studio_tests.rs"]
++mod studio_tests;
+ use super::*;
+ use std::{
+     cell::Cell,
+@@ -104,7 +108,7 @@ fn own_focus(a: &Host) -> HWND {
+             return h;
+         }
+         let ids = if role == Desk { 201..=233 } else { 100..=120 };
+-        for id in ids {
++        for id in ids.chain((301..=316).filter(|_| role == Desk && a.studio.on.get())) {
+             let candidate = child(h, id);
+             if candidate == c && alive(candidate) {
+                 return candidate;
+diff --git a/rust/test_bench06.py b/rust/test_bench06.py
+index 2b57cd7..829685c 100644
+--- a/rust/test_bench06.py
++++ b/rust/test_bench06.py
+@@ -273,6 +273,38 @@ class Trace07(unittest.TestCase):
+                     runner['summarize'](rows, case)
+             row['status'] = 'ok'
+ 
++    def test_failure_marker_cannot_be_scored(self):
++        runner = self.comparison()
++        rows = [dict(t, metrics={'frame_ms': 30}) for t in runner['plan']()]
++        for marker in ('error', 'reason'):
++            for status in ({}, {'status': 'ok'}):
++                bad = dict(rows[-1], **status, **{marker: 'Unstable frame'})
++                with self.subTest(marker=marker, status=status), self.assertRaisesRegex(
++                        ValueError, 'failed measurement'):
++                    runner['summarize'](rows[:-1] + [bad], bad['case'])
++
++    def test_inclusive_frame_interval(self):
++        runner = self.comparison()
++        ms, ns = 'first_focus_to_frame_ms', 'first_focus_to_frame_ns'
++        for precise in (True, False):
++            for full in (True, False):
++                def sample(duration, frame):
++                    values = dict(self.move_sample(3_000_000), second_ms=frame) if full else {}
++                    values[ms] = duration
++                    if precise:
++                        values[ns] = int(duration * 1_000_000)
++                    else:
++                        values.pop(ns, None)
++                    return values
++                rows = [dict(t, kind='move', route='gdi', metrics=sample(2.5, 2.5))
++                        for t in runner['plan']() if t['case'] == 'wide' and t['stage'] in ('aa', 'abba')]
++                self.assertFalse(runner['summarize'](rows, 'wide')[ms]['first_action_gate']['veto'])
++                for total, frame in ([(0, 2.5), (2, 2.5), (3, 0), (3, None)] if full else [(0, None)]):
++                    rows[-1]['metrics'] = sample(total, frame)
++                    with self.subTest(precise=precise, full=full, total=total, frame=frame), self.assertRaisesRegex(
++                            ValueError, 'impossible first focus interval'):
++                        runner['summarize'](rows[::-1], 'wide')
++
+     def test_legacy_failed_pair_remains_incomplete(self):
+         runner = self.comparison()
+         bench = self.comparison('bench05.py')
